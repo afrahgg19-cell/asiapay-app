@@ -1083,6 +1083,32 @@ with tab_kpi:
           cleaned_t_numeric, errors="coerce"
       ).fillna(0.0)
 
+      # عمود R (التاريخ): يُستخدم لفرز الإيداع إلى 1-15 و 16-31
+      if "R" in kpi_df.columns:
+        r_col_name = "R"
+      elif len(kpi_df.columns) > 17:
+        r_col_name = kpi_df.columns[17]
+      else:
+        r_col_name = None
+
+      if r_col_name is None:
+        r_dates = pd.to_datetime(pd.Series(pd.NaT, index=kpi_df.index))
+      else:
+        r_raw = kpi_df[r_col_name]
+        if pd.api.types.is_datetime64_any_dtype(r_raw):
+          r_dates = r_raw
+        else:
+          r_str = r_raw.astype(str).str.strip()
+          r_iso_mask = r_str.str.match(r"^\d{4}-\d{2}-\d{2}")
+          # صيغة 2026-11-05 تتقرأ سنة-شهر-يوم، وغيرها تتقرأ يوم أولاً
+          r_dates = pd.to_datetime(r_str.where(r_iso_mask), errors="coerce")
+          r_dates = r_dates.fillna(
+              pd.to_datetime(
+                  r_str.where(~r_iso_mask), errors="coerce", dayfirst=True
+              )
+          )
+      work_kpi["R_date"] = r_dates
+
       # شيل الصفوف اللي طلع كودها فاضي بعد التوحيد (صفوف فارغة/تالفة)
       work_kpi = work_kpi[work_kpi["G_upper_key"] != ""]
 
@@ -1461,6 +1487,17 @@ with tab_kpi:
         else:
           dep_status = "لازم تعوض"
 
+        # فرز الإيداع حسب تاريخ عمود R: من 1 إلى 15 ومن 16 إلى 31 (شامل)
+        _, dep_grp = kpi_grouped[dep_target_code]
+        dep_is_deposit = dep_grp["B_clean"].str.lower() == "e-money deposit"
+        dep_day = dep_grp["R_date"].dt.day
+        dep_first_half = float(
+            dep_grp.loc[dep_is_deposit & (dep_day <= 15), "T_num"].sum()
+        )
+        dep_second_half = float(
+            dep_grp.loc[dep_is_deposit & (dep_day >= 16), "T_num"].sum()
+        )
+
         dep_rows.append({
             "الشورت كود": dep_target_code,
             "اسم الشركة": dep_name,
@@ -1472,6 +1509,8 @@ with tab_kpi:
             "نسبة الإنجاز (%)": round(
                 dep_amount / dep_target_total * 100.0, 1
             ),
+            "إيداع من 1 إلى 15": dep_first_half,
+            "إيداع من 16 إلى 31": dep_second_half,
         })
 
       dep_summary_df = pd.DataFrame(
@@ -1485,6 +1524,8 @@ with tab_kpi:
               "الحالة",
               "المبلغ المطلوب تعويضه",
               "نسبة الإنجاز (%)",
+              "إيداع من 1 إلى 15",
+              "إيداع من 16 إلى 31",
           ],
       )
 
