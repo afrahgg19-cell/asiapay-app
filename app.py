@@ -131,6 +131,146 @@ def style_with_commas(df_in):
   return df_in.style.format(fmt, na_rep="")
 
 
+# --- دوال تبويب العشوائيات ---
+
+
+def is_valid_employee_name(name):
+  """يستبعد الأسماء الفاضية وأي اسم فروزن (Frozen)"""
+  s = "" if name is None else str(name).strip()
+  if not s or s.lower() == "nan":
+    return False
+  if "frozen" in s.lower() or "فروزن" in s:
+    return False
+  return True
+
+
+def compute_b2b_by_office(file_obj):
+  """يقرأ تقرير KPI ويرجع: الشورت كود، اسم المكتب، مجموع Top to Child"""
+  df_in = pd.read_excel(file_obj, sheet_name=0)
+
+  def pick(preferred, idx):
+    if preferred in df_in.columns:
+      return preferred
+    return df_in.columns[idx] if len(df_in.columns) > idx else None
+
+  g_col = pick("Short Code", 6)
+  f_col = pick("Arabic Name", 5)
+  c_col = pick("Reason Type", 2)
+  t_col = pick("T", 19)
+  if g_col is None or c_col is None or t_col is None:
+    return pd.DataFrame(columns=["code", "name", "b2b"])
+
+  w = pd.DataFrame()
+  w["code"] = df_in[g_col].apply(normalize_short_code)
+  if f_col is not None:
+    w["name"] = df_in[f_col].astype(str).str.strip()
+  else:
+    w["name"] = ""
+  w["reason"] = df_in[c_col].astype(str).str.strip().str.lower()
+  w["t"] = pd.to_numeric(
+      df_in[t_col]
+      .astype(str)
+      .str.replace(",", "", regex=False)
+      .str.replace(" ", "", regex=False)
+      .str.replace("$", "", regex=False),
+      errors="coerce",
+  ).fillna(0.0)
+  w = w[w["code"] != ""]
+
+  names = (
+      w[(w["name"] != "") & (w["name"].str.lower() != "nan")]
+      .groupby("code")["name"]
+      .first()
+  )
+  b2b = (
+      w[w["reason"] == "organization intra account transfer-top to child"]
+      .groupby("code")["t"]
+      .sum()
+  )
+  out = pd.DataFrame({"code": sorted(w["code"].unique())})
+  out["name"] = out["code"].map(names).fillna("")
+  out["b2b"] = out["code"].map(b2b).fillna(0.0)
+  return out
+
+
+@st.cache_data(show_spinner=False)
+def compute_b2b_cached(file_bytes):
+  return compute_b2b_by_office(BytesIO(file_bytes))
+
+
+OFFICE_LEVEL_LABELS = {2: "ممتاز (3 مليون)", 1: "جيد (100 ألف)", 0: "ضعيف"}
+
+
+def office_level(b2b_value):
+  """مستوى المكتب حسب مجموع B2B (نفس حدود حركه 3 مليون وحركه 100 الف)"""
+  if b2b_value > 2999000:
+    return 2
+  if b2b_value > 99000:
+    return 1
+  return 0
+
+
+def compare_two_months(prev_df, cur_df, code_to_emp):
+  """مقارنة بسيطة: صعد / نزل / ثابت مع السبب، لكل مكتب"""
+  m = prev_df.merge(
+      cur_df,
+      on="code",
+      how="outer",
+      suffixes=("_prev", "_cur"),
+      indicator=True,
+  )
+  rows = []
+  for _, r in m.iterrows():
+    prev_b = float(r["b2b_prev"]) if pd.notna(r["b2b_prev"]) else 0.0
+    cur_b = float(r["b2b_cur"]) if pd.notna(r["b2b_cur"]) else 0.0
+    prev_lv = office_level(prev_b)
+    cur_lv = office_level(cur_b)
+    prev_lbl = OFFICE_LEVEL_LABELS[prev_lv]
+    cur_lbl = OFFICE_LEVEL_LABELS[cur_lv]
+
+    name_cur = "" if pd.isna(r["name_cur"]) else str(r["name_cur"]).strip()
+    name_prev = "" if pd.isna(r["name_prev"]) else str(r["name_prev"]).strip()
+    office_name = name_cur if name_cur else name_prev
+
+    if cur_lv > prev_lv:
+      move = "صعد"
+    elif cur_lv < prev_lv:
+      move = "نزل"
+    else:
+      move = "ثابت"
+
+    if r["_merge"] == "left_only":
+      reason = f"ما ظهر بتقرير الشهر الحالي (B2B بالسابق {prev_b:,.0f})"
+    elif r["_merge"] == "right_only":
+      reason = f"مكتب جديد بالشهر الحالي: {cur_lbl} (B2B {cur_b:,.0f})"
+    elif move == "ثابت":
+      reason = (
+          f"نفس المستوى ({cur_lbl}): B2B من {prev_b:,.0f} إلى {cur_b:,.0f}"
+      )
+    else:
+      reason = (
+          f"انتقل من {prev_lbl} إلى {cur_lbl}: B2B من {prev_b:,.0f} إلى"
+          f" {cur_b:,.0f}"
+      )
+
+    rows.append({
+        "الشورت كود": r["code"],
+        "اسم المكتب": office_name,
+        "المندوب": code_to_emp.get(str(r["code"]), "غير محدد"),
+        "وضع المكتب": move,
+        "سبب الوضع": reason,
+    })
+
+  out = pd.DataFrame(
+      rows,
+      columns=["الشورت كود", "اسم المكتب", "المندوب", "وضع المكتب", "سبب الوضع"],
+  )
+  order = {"نزل": 0, "صعد": 1, "ثابت": 2}
+  out["_o"] = out["وضع المكتب"].map(order)
+  out = out.sort_values(["_o", "المندوب", "اسم المكتب"]).drop(columns=["_o"])
+  return out.reset_index(drop=True)
+
+
 # --- لوحة التحكم في الأعلى ---
 st.markdown(
     "<h2 style='text-align: center; color: #1E3A8A;'>💰 نظام إدارة المحفظة"
@@ -139,11 +279,12 @@ st.markdown(
 )
 
 # استخدام الـ Tabs الأربعة العلوية
-tab1, tab2, tab3, tab_kpi = st.tabs([
+tab1, tab2, tab3, tab_kpi, tab_rand = st.tabs([
     "💳 محفظة ASIA PAY",
     "📊 المقارنة بين شهرين",
     "⭐ نسبة الإنجاز",
     "📈 KPI",
+    "🎲 عشوائيات",
 ])
 
 # ====================================================
@@ -1529,6 +1670,12 @@ with tab_kpi:
           ],
       )
 
+      # --- حفظ نسخة كاملة من النتائج لتبويب العشوائيات (قبل حذف J و K و L) ---
+      st.session_state["kpi_full_table"] = final_kpi_table.copy()
+      st.session_state["kpi_emp_summary"] = emp_summary_df
+      st.session_state["kpi_emp_col"] = emp_col_name
+      st.session_state["kpi_work_df"] = work_kpi.copy()
+
       # حذف الأعمدة J و K و L (الأعمدة رقم 10 و 11 و 12) من التقرير
       cols_to_drop_jkl = [
           c for i, c in enumerate(final_kpi_table.columns) if i in (9, 10, 11)
@@ -1692,3 +1839,382 @@ with tab_kpi:
       st.error(f"⚠️ خطأ أثناء معالجة ملف الـ KPI: {err}")
   else:
     st.info("📌 يرجى رفع ملف الإكسل الرئيسي للـ KPI على الأقل لعرض النتائج.")
+
+
+# ====================================================
+# التبويب الخامس: عشوائيات
+# ====================================================
+with tab_rand:
+  st.markdown("### 🎲 عشوائيات")
+
+  kpi_full = st.session_state.get("kpi_full_table")
+  emp_sum = st.session_state.get("kpi_emp_summary")
+  emp_col_saved = st.session_state.get("kpi_emp_col")
+  work_saved = st.session_state.get("kpi_work_df")
+
+  data_ready = (
+      kpi_uploaded_file is not None
+      and kpi_full is not None
+      and emp_col_saved is not None
+      and emp_col_saved in kpi_full.columns
+  )
+
+  # ربط كل شورت كود بموظفه (من عمود اسم الموظف بالإكسل الاختياري)
+  code_to_emp = {}
+  if data_ready:
+    for c_v, e_v in zip(kpi_full["Short Code"], kpi_full[emp_col_saved]):
+      e_s = "" if pd.isna(e_v) else str(e_v).strip()
+      if is_valid_employee_name(e_s):
+        code_to_emp[str(c_v)] = e_s
+
+  emp_names_all = sorted(set(code_to_emp.values()))
+  chosen_emp = st.selectbox(
+      "🔎 فلتر الموظف", ["الكل"] + emp_names_all, key="rand_emp_filter"
+  )
+  if not data_ready:
+    st.info(
+        "📌 ارفع ملف الـ KPI وملف الإكسل الاختياري (فيه اسم الموظف) بتبويب"
+        " **📈 KPI** أولاً حتى تظهر الأقسام الأولى هنا."
+    )
+
+  # ------------------------------------------------
+  # 1) عشوائيات: 10 مكاتب تحتاج تعويض لكل موظف
+  # ------------------------------------------------
+  st.markdown("---")
+  st.subheader("🎲 10 مكاتب تحتاج تعويض لكل موظف (مرتبة من الأقل للأكثر)")
+  rand_all_df = pd.DataFrame()
+  if data_ready:
+    has_cum = (
+        "الرصيد التراكمي" in kpi_full.columns
+        and "وضع المحفظة" in kpi_full.columns
+    )
+    if not has_cum:
+      st.info(
+          "ارفع ملف الرصيد التراكمي بتبويب **📈 KPI** حتى تنحسب المكاتب اللي"
+          " تحتاج تعويض."
+      )
+    else:
+      if "rand_seed" not in st.session_state:
+        st.session_state["rand_seed"] = int(
+            pd.Timestamp.now().strftime("%Y%m%d")
+        )
+      if st.button("🔀 عينة عشوائية جديدة", key="rand_new_sample"):
+        st.session_state["rand_seed"] += 1
+
+      pool = kpi_full[kpi_full["وضع المحفظة"] == "لازم تعوض"].copy()
+      pool["_emp"] = pool["Short Code"].map(code_to_emp)
+      pool = pool[pool["_emp"].notna()]
+      # المبلغ المطلوب للوصول لـ 3 مليون (مو للوضع المثالي)
+      pool["_amount"] = (
+          3000000.0 - pool["الرصيد التراكمي"].astype(float)
+      ).clip(lower=0.0)
+
+      # الموظف اللي خلّص تاركت 3 مليون ما ينحط
+      finished_emps = set()
+      if emp_sum is not None and not emp_sum.empty:
+        done_mask = (emp_sum["تاركت حركه 3 مليون"] > 0) & (
+            emp_sum["نسبة حركه 3 مليون (%)"] >= 100.0
+        )
+        finished_emps = set(emp_sum.loc[done_mask, "اسم الموظف"])
+
+      emp_list = emp_names_all if chosen_emp == "الكل" else [chosen_emp]
+      blocks = []
+      skipped_emps = []
+      for emp_name in emp_list:
+        if emp_name in finished_emps:
+          skipped_emps.append(emp_name)
+          continue
+        grp = pool[pool["_emp"] == emp_name]
+        if grp.empty:
+          continue
+        emp_idx = emp_names_all.index(emp_name)
+        picked = grp.sample(
+            n=min(10, len(grp)),
+            random_state=st.session_state["rand_seed"] + emp_idx,
+        ).sort_values("_amount", ascending=True)
+        show_df = pd.DataFrame({
+            "الشورت كود": picked["Short Code"].values,
+            "اسم المكتب": picked["Organiztione Arabic name"].values,
+            "العنوان": picked["address"].values,
+            "الهاتف": picked["msisdn"].values,
+            "المبلغ المطلوب للوصول لـ 3 مليون": picked["_amount"].values,
+        })
+        st.markdown(f"#### 👤 {emp_name}")
+        st.dataframe(style_with_commas(show_df), use_container_width=True)
+        export_df = show_df.copy()
+        export_df.insert(0, "اسم الموظف", emp_name)
+        blocks.append(export_df)
+
+      if skipped_emps:
+        st.caption(
+            "تم استبعاد الموظفين اللي خلّصوا تاركت 3 مليون: "
+            + "، ".join(skipped_emps)
+        )
+      if blocks:
+        rand_all_df = pd.concat(blocks, ignore_index=True)
+      else:
+        st.info("لا توجد مكاتب تحتاج تعويض ضمن الفلتر الحالي.")
+
+  # ------------------------------------------------
+  # 2) رسم بياني مرتب: الموظفين حسب نسبة التحقيق الكلية
+  # ------------------------------------------------
+  st.markdown("---")
+  st.subheader("📊 ترتيب الموظفين حسب نسبة التحقيق الكلية")
+  chart_emp_df = pd.DataFrame()
+  if data_ready and emp_sum is not None and not emp_sum.empty:
+    ce = emp_sum.copy()
+    ce["tot_t"] = ce["تاركت حركه 100 الف"] + ce["تاركت حركه 3 مليون"]
+    ce["tot_d"] = ce["المحقق حركه 100 الف"] + ce["المحقق حركه 3 مليون"]
+    ce = ce[ce["tot_t"] > 0].copy()
+    if ce.empty:
+      st.info(
+          "أدخل تاركت الموظفين بتبويب **📈 KPI** (قسم إدخال التاركت) حتى يظهر"
+          " الرسم."
+      )
+    else:
+      ce["overall"] = (ce["tot_d"] / ce["tot_t"] * 100.0).round(1)
+      ce = ce.sort_values("overall", ascending=False)
+      ce["label"] = (
+          ce["اسم الموظف"].astype(str)
+          + " (تاركت "
+          + ce["تاركت حركه 100 الف"].astype(int).astype(str)
+          + " / "
+          + ce["تاركت حركه 3 مليون"].astype(int).astype(str)
+          + ")"
+      )
+      try:
+        import altair as alt
+
+        chart_src = ce[["label", "overall"]].copy()
+        chart_src.columns = ["emp", "pct"]
+        max_pct = max(100.0, float(chart_src["pct"].max()))
+        bars = (
+            alt.Chart(chart_src)
+            .mark_bar()
+            .encode(
+                x=alt.X(
+                    "pct:Q",
+                    title="نسبة التحقيق الكلية (%)",
+                    scale=alt.Scale(domain=[0, max_pct]),
+                ),
+                y=alt.Y("emp:N", sort="-x", title=None),
+                tooltip=[
+                    alt.Tooltip("emp:N", title="الموظف"),
+                    alt.Tooltip("pct:Q", title="النسبة %", format=".1f"),
+                ],
+            )
+            .properties(height=max(200, 32 * len(chart_src)))
+        )
+        bar_labels = bars.mark_text(align="left", dx=3).encode(
+            text=alt.Text("pct:Q", format=".1f")
+        )
+        st.altair_chart(bars + bar_labels, use_container_width=True)
+      except Exception:
+        st.bar_chart(ce.set_index("label")["overall"])
+
+      chart_emp_df = pd.DataFrame({
+          "الموظف": ce["label"].values,
+          "تاركت حركه 100 الف": ce["تاركت حركه 100 الف"].values,
+          "تاركت حركه 3 مليون": ce["تاركت حركه 3 مليون"].values,
+          "المحقق الكلي": ce["tot_d"].values,
+          "التاركت الكلي": ce["tot_t"].values,
+          "النسبة الكلية (%)": ce["overall"].values,
+      })
+      st.dataframe(
+          style_with_commas(chart_emp_df), use_container_width=True
+      )
+      st.caption(
+          "النسبة الكلية = (المحقق حركه 100 الف + المحقق حركه 3 مليون) ÷"
+          " (تاركت حركه 100 الف + تاركت حركه 3 مليون). الموظف بدون تاركت مدخل"
+          " ما يظهر بالرسم."
+      )
+
+  # ------------------------------------------------
+  # 3) فرز 1-15 و 16-31 لكل موظف (الإيداع و B2B)
+  # ------------------------------------------------
+  st.markdown("---")
+  st.subheader("📅 فرز الإيداع و B2B لكل موظف: من 1 إلى 15 ومن 16 إلى 31")
+  halves_df = pd.DataFrame()
+  if data_ready and work_saved is not None and not work_saved.empty:
+    hw = work_saved.copy()
+    hw["_emp"] = hw["G_upper_key"].map(code_to_emp)
+    hw = hw[hw["_emp"].notna()]
+    hday = hw["R_date"].dt.day
+    dep_m = hw["B_clean"].str.lower() == "e-money deposit"
+    b2b_m = (
+        hw["C_clean"].str.lower()
+        == "organization intra account transfer-top to child"
+    )
+    hw["dep_1"] = hw["T_num"].where(dep_m & (hday <= 15), 0.0)
+    hw["dep_2"] = hw["T_num"].where(dep_m & (hday >= 16), 0.0)
+    hw["b2b_1"] = hw["T_num"].where(b2b_m & (hday <= 15), 0.0)
+    hw["b2b_2"] = hw["T_num"].where(b2b_m & (hday >= 16), 0.0)
+    halves_df = (
+        hw.groupby("_emp")[["dep_1", "dep_2", "b2b_1", "b2b_2"]]
+        .sum()
+        .reset_index()
+    )
+    halves_df.columns = [
+        "اسم الموظف",
+        "إيداع من 1 إلى 15",
+        "إيداع من 16 إلى 31",
+        "B2B من 1 إلى 15",
+        "B2B من 16 إلى 31",
+    ]
+    if chosen_emp != "الكل":
+      halves_df = halves_df[halves_df["اسم الموظف"] == chosen_emp]
+    halves_df = halves_df.reset_index(drop=True)
+    st.dataframe(style_with_commas(halves_df), use_container_width=True)
+    st.caption(
+        "الفرز حسب تاريخ عمود R. الرصيد التراكمي ما ينفرز حسب التاريخ لأنه"
+        " رصيد يومي مجمّع مو حركات بتواريخ."
+    )
+  elif data_ready:
+    st.info("لا توجد حركات لعرض الفرز.")
+
+  # ------------------------------------------------
+  # 4) سجل المقارنة: شهر سابق مقابل شهر حالي
+  # ------------------------------------------------
+  st.markdown("---")
+  st.subheader("📈 سجل المقارنة: شهر سابق مقابل شهر حالي")
+  st.write(
+      "ارفع تقرير الشهر السابق وتقرير الشهر الحالي، ويبين منو صعد ومنو نزل"
+      " ومنو ثابت، مع السبب (حسب مجموع Busines to Business transfer)."
+  )
+  col_cp, col_cc = st.columns(2)
+  with col_cp:
+    cmp_prev_file = st.file_uploader(
+        "تقرير الشهر السابق (Excel)",
+        type=["xlsx", "xls"],
+        key="cmp_prev_file_v1",
+    )
+  with col_cc:
+    cmp_cur_file = st.file_uploader(
+        "تقرير الشهر الحالي (Excel)",
+        type=["xlsx", "xls"],
+        key="cmp_cur_file_v1",
+    )
+
+  cmp_df = pd.DataFrame()
+  if cmp_prev_file is not None and cmp_cur_file is not None:
+    try:
+      prev_m = compute_b2b_cached(cmp_prev_file.getvalue())
+      cur_m = compute_b2b_cached(cmp_cur_file.getvalue())
+      cmp_full = compare_two_months(prev_m, cur_m, code_to_emp)
+
+      n_up = int((cmp_full["وضع المكتب"] == "صعد").sum())
+      n_down = int((cmp_full["وضع المكتب"] == "نزل").sum())
+      n_same = int((cmp_full["وضع المكتب"] == "ثابت").sum())
+      st.write(f"⬆️ صعد: **{n_up}**  |  ⬇️ نزل: **{n_down}**  |  ➖ ثابت: **{n_same}**")
+
+      col_f1, col_f2 = st.columns(2)
+      with col_f1:
+        move_filter = st.multiselect(
+            "فلتر وضع المكتب",
+            ["صعد", "نزل", "ثابت"],
+            default=["صعد", "نزل", "ثابت"],
+            key="cmp_move_filter",
+        )
+      with col_f2:
+        name_search = st.text_input(
+            "🔍 بحث باسم المكتب", key="cmp_name_search"
+        )
+
+      cmp_df = cmp_full[cmp_full["وضع المكتب"].isin(move_filter)]
+      if chosen_emp != "الكل":
+        cmp_df = cmp_df[cmp_df["المندوب"] == chosen_emp]
+      if name_search.strip():
+        cmp_df = cmp_df[
+            cmp_df["اسم المكتب"].str.contains(
+                name_search.strip(), case=False, na=False, regex=False
+            )
+        ]
+      cmp_df = cmp_df.reset_index(drop=True)
+      st.dataframe(
+          cmp_df[["اسم المكتب", "المندوب", "وضع المكتب", "سبب الوضع"]],
+          use_container_width=True,
+      )
+    except Exception as e_cmp:
+      st.error(f"⚠️ خطأ أثناء مقارنة الشهرين: {e_cmp}")
+  else:
+    st.info("💡 ارفع تقرير الشهر السابق وتقرير الشهر الحالي لعرض المقارنة.")
+
+  # ------------------------------------------------
+  # 5) تحميل كل العشوائيات كإكسل
+  # ------------------------------------------------
+  st.markdown("---")
+  export_frames = []
+  if not rand_all_df.empty:
+    export_frames.append(("العشوائيات", rand_all_df))
+  if not chart_emp_df.empty:
+    export_frames.append(("ترتيب الموظفين", chart_emp_df))
+  if not halves_df.empty:
+    export_frames.append(("فرز 1-15 و 16-31", halves_df))
+  if not cmp_df.empty:
+    export_frames.append((
+        "سجل المقارنة",
+        cmp_df[["اسم المكتب", "المندوب", "وضع المكتب", "سبب الوضع"]],
+    ))
+
+  if export_frames:
+    buffer_rand = BytesIO()
+    with pd.ExcelWriter(buffer_rand, engine="openpyxl") as writer:
+      for sheet_title, sheet_df in export_frames:
+        sheet_df.to_excel(writer, index=False, sheet_name=sheet_title)
+
+    buffer_rand.seek(0)
+    wb_r = openpyxl.load_workbook(buffer_rand)
+    for ws_x in wb_r.worksheets:
+      apply_kpl_styling_to_sheet(ws_x)
+      # أعمدة النسب (%) بخانة عشرية وحدة
+      for c_idx in range(1, ws_x.max_column + 1):
+        if "%" in str(ws_x.cell(row=1, column=c_idx).value or ""):
+          for r_idx in range(2, ws_x.max_row + 1):
+            ws_x.cell(row=r_idx, column=c_idx).number_format = "0.0"
+
+    # رسم بياني أعمدة مرتب بشيت ترتيب الموظفين
+    if "ترتيب الموظفين" in wb_r.sheetnames:
+      from openpyxl.chart import BarChart, Reference
+
+      ws_c = wb_r["ترتيب الموظفين"]
+      n_rows = ws_c.max_row - 1
+      pct_col_idx = None
+      for c_idx in range(1, ws_c.max_column + 1):
+        if "النسبة الكلية" in str(ws_c.cell(row=1, column=c_idx).value or ""):
+          pct_col_idx = c_idx
+      if pct_col_idx is not None and n_rows > 0:
+        bar_chart = BarChart()
+        bar_chart.type = "bar"
+        bar_chart.title = "نسبة التحقيق الكلية لكل موظف (%)"
+        bar_chart.legend = None
+        bar_chart.add_data(
+            Reference(
+                ws_c, min_col=pct_col_idx, min_row=1, max_row=n_rows + 1
+            ),
+            titles_from_data=True,
+        )
+        bar_chart.set_categories(
+            Reference(ws_c, min_col=1, min_row=2, max_row=n_rows + 1)
+        )
+        bar_chart.x_axis.scaling.orientation = "maxMin"
+        bar_chart.x_axis.delete = False
+        bar_chart.y_axis.delete = False
+        bar_chart.height = max(8, 1.2 * n_rows + 4)
+        bar_chart.width = 20
+        ws_c.add_chart(bar_chart, f"{get_column_letter(ws_c.max_column + 2)}2")
+
+    buffer_rand = BytesIO()
+    wb_r.save(buffer_rand)
+    buffer_rand.seek(0)
+
+    st.download_button(
+        label="📥 تحميل كل العشوائيات (Excel)",
+        data=buffer_rand,
+        file_name="Random_Offices_Report.xlsx",
+        mime=(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        ),
+        key="download_rand_excel_all",
+    )
+  else:
+    st.info("لا توجد بيانات للتحميل حالياً.")
