@@ -26,11 +26,13 @@ st.set_page_config(
 # ====================================================
 
 
-def verify_totp(secret_b32, code, window=1):
+def verify_totp(secret_b32, code, past_steps=3, future_steps=1):
   """
   يتحقق من رمز TOTP (RFC 6238: SHA1، 6 أرقام، 30 ثانية).
   يرجع رقم الفترة الزمنية إذا الرمز صحيح، وإلا None.
-  window=1 يعني يقبل الفترة الحالية والسابقة والجاية (فرق ساعة التلفون).
+  past_steps=3: الرمز يبقى مقبول 90 ثانية على الأقل بعد ما يطلع بالتطبيق
+  (حتى لو تغيّر الرمز بالتطبيق وانت توّك تكتبه).
+  future_steps=1: يسمح بفرق بسيط إذا ساعة التلفون متقدمة.
   """
   try:
     s = str(secret_b32).replace(" ", "").upper()
@@ -44,8 +46,10 @@ def verify_totp(secret_b32, code, window=1):
     return None
 
   counter_now = int(time.time() // 30)
-  for offset in range(-window, window + 1):
+  for offset in range(-past_steps, future_steps + 1):
     counter = counter_now + offset
+    if counter < 0:
+      continue
     digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
     pos = digest[-1] & 0x0F
     value = (struct.unpack(">I", digest[pos:pos + 4])[0] & 0x7FFFFFFF) % 1000000
@@ -60,143 +64,30 @@ def get_used_totp_store():
   return {}
 
 
-# مدة بقاء الدخول بعد تسجيل الدخول (بالدقائق)، حتى لو حدّثت الصفحة
-SESSION_MINUTES = 90
-
-
-@st.cache_resource
-def get_revoked_tokens():
-  """توقيعات الدخول اللي انعمل لها تسجيل خروج، ما ترجع تنقبل"""
-  return set()
-
-
-def _token_key():
-  """مفتاح توقيع مشتق من الأسرار، تغيير كلمة السر يلغي كل الجلسات القديمة"""
-  try:
-    base = repr(sorted(dict(st.secrets["users"]).items())) + repr(
-        sorted(dict(st.secrets["totp"]).items())
-    )
-    base += str(st.secrets.get("auth_key", ""))
-  except Exception:
-    return None
-  return hashlib.sha256(base.encode("utf-8")).digest()
-
-
-def make_login_token(username, key):
-  """يسوي توكن موقّع فيه اسم المستخدم ووقت الانتهاء، ويرجع (التوكن، الانتهاء)"""
-  expiry = int(time.time()) + SESSION_MINUTES * 60
-  payload = (
-      base64.urlsafe_b64encode(f"{username}|{expiry}".encode("utf-8"))
-      .decode("ascii")
-      .rstrip("=")
-  )
-  sig = hmac.new(key, payload.encode("ascii"), hashlib.sha256).hexdigest()
-  return f"{payload}.{sig}", expiry
-
-
-def parse_login_token(token, key):
-  """يتحقق من التوكن (التوقيع + الانتهاء + ما انعمل له خروج). يرجع (المستخدم، الانتهاء) أو None"""
-  try:
-    payload, sig = str(token).split(".", 1)
-    expected = hmac.new(key, payload.encode("ascii"), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected):
-      return None
-    if sig in get_revoked_tokens():
-      return None
-    raw = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
-    username, expiry = raw.decode("utf-8").rsplit("|", 1)
-    if time.time() > int(expiry):
-      return None
-    return username, int(expiry)
-  except Exception:
-    return None
-
-
-def _get_url_token():
-  try:
-    val = st.query_params.get("t")
-    if isinstance(val, list):
-      val = val[0] if val else None
-    return val
-  except Exception:
-    return None
-
-
-def _set_url_token(token):
-  try:
-    st.query_params["t"] = token
-  except Exception:
-    pass
-
-
-def _clear_url_token():
-  try:
-    if "t" in st.query_params:
-      del st.query_params["t"]
-  except Exception:
-    pass
-
-
 def require_login():
   """يوقف البرنامج ويعرض شاشة الدخول إلا إذا المستخدم مسجّل دخوله"""
-  try:
-    users_cfg = dict(st.secrets["users"])
-    totp_cfg = dict(st.secrets["totp"])
-  except Exception:
-    st.markdown(
-        "<h2 style='text-align: center; color: #1E3A8A;'>🔐 تسجيل الدخول -"
-        " ASIA PAY</h2>",
-        unsafe_allow_html=True,
-    )
-    st.error(
-        "⚠️ إعدادات الدخول غير موجودة. أضف الأقسام [users] و [totp] بـ"
-        " Secrets حتى يشتغل البرنامج."
-    )
-    st.stop()
-
-  token_key = _token_key()
-
-  # 1) جلسة شغالة؟ نتأكد ما انتهت الـ 90 دقيقة
   if st.session_state.get("auth_user"):
-    if time.time() <= st.session_state.get("auth_expiry", 0):
-      mins_left = int((st.session_state["auth_expiry"] - time.time()) // 60)
-      st.sidebar.write(f"👤 {st.session_state['auth_user']}")
-      st.sidebar.caption(f"⏱️ تنتهي الجلسة بعد {mins_left} دقيقة")
-      if st.sidebar.button("🚪 تسجيل الخروج", key="logout_btn"):
-        old_token = st.session_state.get("auth_token")
-        if old_token and "." in old_token:
-          get_revoked_tokens().add(old_token.split(".", 1)[1])
-        for k in ("auth_user", "auth_expiry", "auth_token"):
-          st.session_state.pop(k, None)
-        _clear_url_token()
-        st.rerun()
-      return
-    for k in ("auth_user", "auth_expiry", "auth_token"):
-      st.session_state.pop(k, None)
-    _clear_url_token()
-    st.session_state["session_expired_msg"] = True
-
-  # 2) رجعت للصفحة (تحديث/فتح الرابط) والتوكن بالرابط ما انتهى؟ ندخلك مباشرة
-  url_token = _get_url_token()
-  if url_token and token_key is not None:
-    parsed = parse_login_token(url_token, token_key)
-    if parsed is not None and parsed[0] in users_cfg:
-      st.session_state["auth_user"] = parsed[0]
-      st.session_state["auth_expiry"] = parsed[1]
-      st.session_state["auth_token"] = url_token
+    st.sidebar.write(f"👤 {st.session_state['auth_user']}")
+    if st.sidebar.button("🚪 تسجيل الخروج", key="logout_btn"):
+      st.session_state.pop("auth_user", None)
       st.rerun()
-    else:
-      _clear_url_token()
+    return
 
   st.markdown(
       "<h2 style='text-align: center; color: #1E3A8A;'>🔐 تسجيل الدخول -"
       " ASIA PAY</h2>",
       unsafe_allow_html=True,
   )
-  if st.session_state.pop("session_expired_msg", False):
-    st.warning(
-        f"⏱️ انتهت جلستك ({SESSION_MINUTES} دقيقة)، سجّل دخول من جديد."
+
+  try:
+    users_cfg = dict(st.secrets["users"])
+    totp_cfg = dict(st.secrets["totp"])
+  except Exception:
+    st.error(
+        "⚠️ إعدادات الدخول غير موجودة. أضف الأقسام [users] و [totp] بـ"
+        " Secrets حتى يشتغل البرنامج."
     )
+    st.stop()
 
   now_ts = time.time()
   locked_until = st.session_state.get("login_locked_until", 0.0)
@@ -206,8 +97,15 @@ def require_login():
     st.stop()
 
   with st.form("login_form"):
-    username = st.text_input("اسم المستخدم")
-    password = st.text_input("كلمة السر", type="password")
+    try:
+      # autocomplete يخلي المتصفح يعرض حفظ اسم المستخدم وكلمة السر
+      username = st.text_input("اسم المستخدم", autocomplete="username")
+      password = st.text_input(
+          "كلمة السر", type="password", autocomplete="current-password"
+      )
+    except TypeError:
+      username = st.text_input("اسم المستخدم")
+      password = st.text_input("كلمة السر", type="password")
     otp_code = st.text_input("رمز المصادقة (6 أرقام من التطبيق)", max_chars=6)
     submitted = st.form_submit_button("🔐 دخول")
 
@@ -231,12 +129,8 @@ def require_login():
         ok = True
 
     if ok:
-      new_token, new_expiry = make_login_token(username, token_key)
       st.session_state["auth_user"] = username
-      st.session_state["auth_expiry"] = new_expiry
-      st.session_state["auth_token"] = new_token
       st.session_state["login_fails"] = 0
-      _set_url_token(new_token)
       st.rerun()
     else:
       fails = st.session_state.get("login_fails", 0) + 1
@@ -249,6 +143,7 @@ def require_login():
         st.error("بيانات الدخول غير صحيحة.")
 
   st.stop()
+
 
 require_login()
 
