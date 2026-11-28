@@ -7,7 +7,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 import pandas as pd
 import psycopg2
-from psycopg2.extras import RealDictCursor
+from psycopg2.extras import RealDictCursor, execute_values
 import streamlit as st
 
 # إعدادات الصفحة
@@ -649,6 +649,113 @@ def save_employee_targets(month_key, rows):
     return False
 
 
+# --- لقطات رصيد المحفظة اليومية (تنحفظ تلقائياً بقاعدة البيانات) ---
+
+
+def get_now_baghdad():
+  try:
+    return pd.Timestamp.now(tz="Asia/Baghdad")
+  except Exception:
+    return pd.Timestamp.now()
+
+
+def ensure_snapshots_table(cur):
+  cur.execute("""
+      CREATE TABLE IF NOT EXISTS wallet_snapshots (
+          short_code TEXT NOT NULL,
+          snap_date DATE NOT NULL,
+          balance DOUBLE PRECISION NOT NULL,
+          PRIMARY KEY (short_code, snap_date)
+      )
+  """)
+
+
+def save_wallet_snapshot(snap_date, balance_map):
+  """يحفظ رصيد كل مكتب بتاريخ معين (نفس التاريخ مرتين ينكتب فوقه)"""
+  rows = [
+      (str(k), snap_date, float(v)) for k, v in balance_map.items() if str(k)
+  ]
+  if not rows:
+    return 0
+  try:
+    with get_db_connection() as conn:
+      cur = conn.cursor()
+      ensure_snapshots_table(cur)
+      execute_values(
+          cur,
+          """
+              INSERT INTO wallet_snapshots (short_code, snap_date, balance)
+              VALUES %s
+              ON CONFLICT (short_code, snap_date)
+              DO UPDATE SET balance = EXCLUDED.balance
+          """,
+          rows,
+      )
+      cur.close()
+    return len(rows)
+  except Exception as e:
+    st.error(f"⚠️ خطأ أثناء حفظ لقطة رصيد المحفظة: {e}")
+    return -1
+
+
+def load_wallet_snapshots(date_from, date_to):
+  """يرجع DataFrame: short_code, snap_date, balance ضمن فترة معينة"""
+  try:
+    with get_db_connection() as conn:
+      cur = conn.cursor()
+      ensure_snapshots_table(cur)
+      cur.execute(
+          "SELECT short_code, snap_date, balance FROM wallet_snapshots"
+          " WHERE snap_date BETWEEN %s AND %s",
+          (date_from, date_to),
+      )
+      rows = cur.fetchall()
+      cur.close()
+    out = pd.DataFrame(rows, columns=["short_code", "snap_date", "balance"])
+    out["balance"] = out["balance"].astype(float)
+    return out
+  except Exception as e:
+    st.error(f"⚠️ خطأ أثناء تحميل لقطات رصيد المحفظة: {e}")
+    return pd.DataFrame(columns=["short_code", "snap_date", "balance"])
+
+
+def list_wallet_snapshot_dates():
+  """ملخص اللقطات المحفوظة: التاريخ، عدد المكاتب، مجموع الأرصدة"""
+  try:
+    with get_db_connection() as conn:
+      cur = conn.cursor()
+      ensure_snapshots_table(cur)
+      cur.execute(
+          "SELECT snap_date, COUNT(*), SUM(balance) FROM wallet_snapshots"
+          " GROUP BY snap_date ORDER BY snap_date DESC"
+      )
+      rows = cur.fetchall()
+      cur.close()
+    out = pd.DataFrame(
+        rows, columns=["التاريخ", "عدد المكاتب", "مجموع الأرصدة"]
+    )
+    out["مجموع الأرصدة"] = out["مجموع الأرصدة"].astype(float)
+    return out
+  except Exception as e:
+    st.error(f"⚠️ خطأ أثناء قراءة اللقطات المحفوظة: {e}")
+    return pd.DataFrame(columns=["التاريخ", "عدد المكاتب", "مجموع الأرصدة"])
+
+
+def delete_wallet_snapshot(snap_date):
+  try:
+    with get_db_connection() as conn:
+      cur = conn.cursor()
+      ensure_snapshots_table(cur)
+      cur.execute(
+          "DELETE FROM wallet_snapshots WHERE snap_date = %s", (snap_date,)
+      )
+      cur.close()
+    return True
+  except Exception as e:
+    st.error(f"⚠️ خطأ أثناء حذف اللقطة: {e}")
+    return False
+
+
 # --- الحفاظ على حالة الجرد الكلي ومقارنة الشهور في الذاكرة ---
 if "pivot_result" not in st.session_state:
   st.session_state["pivot_result"] = None
@@ -1177,6 +1284,12 @@ with tab_kpi:
       value=int(pd.Timestamp.now().day),
       step=1,
       key="kpi_cum_day_v1",
+  )
+
+  snap_date_input = st.date_input(
+      "تاريخ رصيد المحفظة (يُحفظ بهذا التاريخ تلقائياً)",
+      value=(get_now_baghdad() - pd.Timedelta(days=1)).date(),
+      key="kpi_snap_date_v1",
   )
 
   if kpi_uploaded_file is not None:
@@ -1757,6 +1870,29 @@ with tab_kpi:
       st.session_state["kpi_emp_col"] = emp_col_name
       st.session_state["kpi_work_df"] = work_kpi.copy()
 
+      # --- حفظ لقطة رصيد المحفظة بقاعدة البيانات (تلقائي) ---
+      # يحفظ مرة وحدة لكل ملف وتاريخ، مو مع كل تحديث للصفحة
+      if wallet_balance_map:
+        snap_date_val = pd.Timestamp(snap_date_input).date()
+        snap_sig = (
+            f"{kpi_uploaded_file.name}|{getattr(kpi_uploaded_file, 'size', 0)}"
+            f"|{snap_date_val}"
+        )
+        if st.session_state.get("snap_saved_sig") != snap_sig:
+          saved_n = save_wallet_snapshot(snap_date_val, wallet_balance_map)
+          if saved_n > 0:
+            st.session_state["snap_saved_sig"] = snap_sig
+            st.session_state["snap_last_msg"] = (
+                f"💾 تم حفظ رصيد المحفظة بتاريخ {snap_date_val:%d/%m/%Y}"
+                f" لـ {saved_n} مكتب."
+            )
+        if st.session_state.get("snap_last_msg"):
+          st.success(st.session_state["snap_last_msg"])
+      else:
+        st.caption(
+            "ما انلقت أرصدة بورقة Wallet report، فما انحفظت لقطة رصيد."
+        )
+
       # حذف الأعمدة J و K و L (الأعمدة رقم 10 و 11 و 12) من التقرير
       cols_to_drop_jkl = [
           c for i, c in enumerate(final_kpi_table.columns) if i in (9, 10, 11)
@@ -1958,6 +2094,28 @@ with tab_rand:
         " **📈 KPI** أولاً حتى تظهر الأقسام الأولى هنا."
     )
 
+  with st.expander("🗂️ لقطات رصيد المحفظة المحفوظة"):
+    snaps_summary = list_wallet_snapshot_dates()
+    if snaps_summary.empty:
+      st.info(
+          "لا توجد لقطات محفوظة بعد. تنحفظ تلقائياً كل ما ترفع تقرير الكيبي"
+          " بتبويب KPI."
+      )
+    else:
+      st.dataframe(
+          style_with_commas(snaps_summary), use_container_width=True
+      )
+      del_snap_date = st.selectbox(
+          "اختر تاريخ لحذف لقطته (إذا انحفظ بتاريخ غلط)",
+          snaps_summary["التاريخ"].tolist(),
+          key="snap_del_date",
+      )
+      if st.button("🗑️ حذف لقطة هذا التاريخ", key="snap_del_btn"):
+        if delete_wallet_snapshot(del_snap_date):
+          st.session_state.pop("snap_last_msg", None)
+          st.success("تم حذف اللقطة.")
+          st.rerun()
+
   # ------------------------------------------------
   # 1) عشوائيات: 10 مكاتب تحتاج تعويض لكل موظف
   # ------------------------------------------------
@@ -1981,6 +2139,62 @@ with tab_rand:
         )
       if st.button("🔀 عينة عشوائية جديدة", key="rand_new_sample"):
         st.session_state["rand_seed"] += 1
+
+      # --- رصيد المحفظة حسب الفترات (من اللقطات المحفوظة) ---
+      # الفترة 1: من آخر يوم بالشهر السابق (30 أو 31) إلى 16 (داخل)
+      # الفترة 2: من 17 إلى آخر يوم بالشهر (بدون 16 وبدون 1 من الشهر الجاي)
+      w1_col_name = None
+      w2_col_name = None
+      w1_map = {}
+      w2_map = {}
+      snaps_dates_df = list_wallet_snapshot_dates()
+      if snaps_dates_df.empty:
+        st.caption(
+            "لا توجد لقطات رصيد محفوظة بعد، فما راح تظهر أعمدة رصيد المحفظة"
+            " حسب الفترات."
+        )
+      else:
+        month_opts = sorted(
+            {pd.Timestamp(d).strftime("%Y-%m") for d in snaps_dates_df["التاريخ"]},
+            reverse=True,
+        )
+        sel_month = st.selectbox(
+            "📅 الشهر لفترات رصيد المحفظة", month_opts, key="rand_wallet_month"
+        )
+        y_sel, m_sel = int(sel_month[:4]), int(sel_month[5:7])
+        month_first = pd.Timestamp(year=y_sel, month=m_sel, day=1)
+        w1_start = (month_first - pd.Timedelta(days=1)).date()
+        w1_end = pd.Timestamp(year=y_sel, month=m_sel, day=16).date()
+        w2_start = pd.Timestamp(year=y_sel, month=m_sel, day=17).date()
+        w2_end = (
+            (month_first + pd.offsets.MonthBegin(1)) - pd.Timedelta(days=1)
+        ).date()
+
+        snap_rows = load_wallet_snapshots(w1_start, w2_end)
+        if not snap_rows.empty:
+          snap_dt = pd.to_datetime(snap_rows["snap_date"])
+          m1 = (snap_dt >= pd.Timestamp(w1_start)) & (
+              snap_dt <= pd.Timestamp(w1_end)
+          )
+          m2 = (snap_dt >= pd.Timestamp(w2_start)) & (
+              snap_dt <= pd.Timestamp(w2_end)
+          )
+          w1_map = snap_rows[m1].groupby("short_code")["balance"].sum().to_dict()
+          w2_map = snap_rows[m2].groupby("short_code")["balance"].sum().to_dict()
+          n_days1 = snap_dt[m1].dt.normalize().nunique()
+          n_days2 = snap_dt[m2].dt.normalize().nunique()
+        else:
+          n_days1 = 0
+          n_days2 = 0
+        tot_days1 = (w1_end - w1_start).days + 1
+        tot_days2 = (w2_end - w2_start).days + 1
+        w1_col_name = f"رصيد المحفظة من {w1_start:%d/%m} إلى {w1_end:%d/%m}"
+        w2_col_name = f"رصيد المحفظة من {w2_start:%d/%m} إلى {w2_end:%d/%m}"
+        st.caption(
+            f"الفترة الأولى: {n_days1} يوم محفوظ من {tot_days1} | الفترة"
+            f" الثانية: {n_days2} يوم محفوظ من {tot_days2}. الرقم = مجموع"
+            " أرصدة الأيام المحفوظة بالفترة."
+        )
 
       pool = kpi_full[kpi_full["وضع المحفظة"] == "لازم تعوض"].copy()
       pool["_emp"] = pool["Short Code"].map(code_to_emp)
@@ -2020,6 +2234,9 @@ with tab_rand:
             "الهاتف": picked["msisdn"].values,
             "المبلغ المطلوب للوصول لـ 3 مليون": picked["_amount"].values,
         })
+        if w1_col_name is not None:
+          show_df[w1_col_name] = picked["Short Code"].map(w1_map).values
+          show_df[w2_col_name] = picked["Short Code"].map(w2_map).values
         st.markdown(f"#### 👤 {emp_name}")
         st.dataframe(style_with_commas(show_df), use_container_width=True)
         export_df = show_df.copy()
