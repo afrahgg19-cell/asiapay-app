@@ -1,7 +1,12 @@
 from contextlib import contextmanager
 from copy import copy
 from io import BytesIO
+import base64
+import hashlib
+import hmac
 import os
+import struct
+import time
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
@@ -14,6 +19,122 @@ import streamlit as st
 st.set_page_config(
     page_title="نظام إدارة المحفظة المالية الكبرى - ASIA PAY", layout="wide"
 )
+
+# ====================================================
+# حماية الدخول: اسم مستخدم + كلمة سر + رمز تطبيق المصادقة (TOTP)
+# بيانات المستخدمين تنقرأ من Streamlit Secrets (أقسام [users] و [totp])
+# ====================================================
+
+
+def verify_totp(secret_b32, code, window=1):
+  """
+  يتحقق من رمز TOTP (RFC 6238: SHA1، 6 أرقام، 30 ثانية).
+  يرجع رقم الفترة الزمنية إذا الرمز صحيح، وإلا None.
+  window=1 يعني يقبل الفترة الحالية والسابقة والجاية (فرق ساعة التلفون).
+  """
+  try:
+    s = str(secret_b32).replace(" ", "").upper()
+    s += "=" * (-len(s) % 8)
+    key = base64.b32decode(s)
+  except Exception:
+    return None
+
+  code = str(code).strip().replace(" ", "")
+  if not (code.isdigit() and len(code) == 6):
+    return None
+
+  counter_now = int(time.time() // 30)
+  for offset in range(-window, window + 1):
+    counter = counter_now + offset
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    pos = digest[-1] & 0x0F
+    value = (struct.unpack(">I", digest[pos:pos + 4])[0] & 0x7FFFFFFF) % 1000000
+    if hmac.compare_digest(f"{value:06d}", code):
+      return counter
+  return None
+
+
+@st.cache_resource
+def get_used_totp_store():
+  """يحفظ آخر رمز انستخدم لكل مستخدم حتى ما ينستخدم نفس الرمز مرتين"""
+  return {}
+
+
+def require_login():
+  """يوقف البرنامج ويعرض شاشة الدخول إلا إذا المستخدم مسجّل دخوله"""
+  if st.session_state.get("auth_user"):
+    st.sidebar.write(f"👤 {st.session_state['auth_user']}")
+    if st.sidebar.button("🚪 تسجيل الخروج", key="logout_btn"):
+      st.session_state.pop("auth_user", None)
+      st.rerun()
+    return
+
+  st.markdown(
+      "<h2 style='text-align: center; color: #1E3A8A;'>🔐 تسجيل الدخول -"
+      " ASIA PAY</h2>",
+      unsafe_allow_html=True,
+  )
+
+  try:
+    users_cfg = dict(st.secrets["users"])
+    totp_cfg = dict(st.secrets["totp"])
+  except Exception:
+    st.error(
+        "⚠️ إعدادات الدخول غير موجودة. أضف الأقسام [users] و [totp] بـ"
+        " Secrets حتى يشتغل البرنامج."
+    )
+    st.stop()
+
+  now_ts = time.time()
+  locked_until = st.session_state.get("login_locked_until", 0.0)
+  if now_ts < locked_until:
+    mins_left = int((locked_until - now_ts) // 60) + 1
+    st.error(f"⛔ محاولات كثيرة غلط. جرّب بعد {mins_left} دقيقة.")
+    st.stop()
+
+  with st.form("login_form"):
+    username = st.text_input("اسم المستخدم")
+    password = st.text_input("كلمة السر", type="password")
+    otp_code = st.text_input("رمز المصادقة (6 أرقام من التطبيق)", max_chars=6)
+    submitted = st.form_submit_button("🔐 دخول")
+
+  if submitted:
+    username = username.strip()
+    ok = False
+    expected_pw = users_cfg.get(username)
+    secret = totp_cfg.get(username)
+    if expected_pw is not None and secret is not None:
+      pw_ok = hmac.compare_digest(
+          str(password).encode("utf-8"), str(expected_pw).encode("utf-8")
+      )
+      matched_counter = verify_totp(secret, otp_code)
+      used_store = get_used_totp_store()
+      if (
+          pw_ok
+          and matched_counter is not None
+          and matched_counter > used_store.get(username, -1)
+      ):
+        used_store[username] = matched_counter
+        ok = True
+
+    if ok:
+      st.session_state["auth_user"] = username
+      st.session_state["login_fails"] = 0
+      st.rerun()
+    else:
+      fails = st.session_state.get("login_fails", 0) + 1
+      st.session_state["login_fails"] = fails
+      if fails >= 5:
+        st.session_state["login_locked_until"] = time.time() + 300
+        st.session_state["login_fails"] = 0
+        st.error("⛔ محاولات كثيرة غلط. انقفل الدخول 5 دقائق.")
+      else:
+        st.error("بيانات الدخول غير صحيحة.")
+
+  st.stop()
+
+
+require_login()
 
 # --- دالة تطبيق تنسيق KPL (رمادي/رصاصي، حدود، خط 14) ---
 
