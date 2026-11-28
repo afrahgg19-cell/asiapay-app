@@ -148,6 +148,45 @@ def compute_b2b_by_office(file_obj):
   """يقرأ تقرير KPI ويرجع: الشورت كود، اسم المكتب، مجموع Top to Child"""
   df_in = pd.read_excel(file_obj, sheet_name=0)
 
+  # لو الملف هو تقرير الكيبي الجاهز (اللي نزّله البرنامج)، نقرأ منه جاهز
+  b2b_kpi_col = find_col_flexible(df_in.columns, ["businestobusinesstransfer"])
+  if b2b_kpi_col is not None:
+    code_c = find_col_flexible(df_in.columns, ["shortcode"])
+    name_c = find_col_flexible(df_in.columns, ["arabicname", "اسم"])
+    d100_c = find_col_flexible(df_in.columns, ["حركه100"])
+    d3m_c = find_col_flexible(df_in.columns, ["حركه3مليون"])
+    if code_c is None:
+      return pd.DataFrame(columns=["code", "name", "b2b", "d100", "d3m"])
+    k = pd.DataFrame()
+    k["code"] = df_in[code_c].apply(normalize_short_code)
+    if name_c is not None:
+      k["name"] = df_in[name_c].astype(str).str.strip()
+    else:
+      k["name"] = ""
+    k["name"] = k["name"].where(k["name"].str.lower() != "nan", "")
+    k["b2b"] = pd.to_numeric(
+        df_in[b2b_kpi_col]
+        .astype(str)
+        .str.replace(",", "", regex=False)
+        .str.replace(" ", "", regex=False),
+        errors="coerce",
+    ).fillna(0.0)
+    if d100_c is not None:
+      k["d100"] = df_in[d100_c].astype(str).str.strip().str.lower() == "done"
+    else:
+      k["d100"] = k["b2b"] > 99000
+    if d3m_c is not None:
+      k["d3m"] = df_in[d3m_c].astype(str).str.strip().str.lower() == "done"
+    else:
+      k["d3m"] = k["b2b"] > 2999000
+    k = k[k["code"] != ""]
+    return k.groupby("code", as_index=False).agg(
+        name=("name", "first"),
+        b2b=("b2b", "sum"),
+        d100=("d100", "max"),
+        d3m=("d3m", "max"),
+    )
+
   def pick(preferred, idx):
     if preferred in df_in.columns:
       return preferred
@@ -158,7 +197,7 @@ def compute_b2b_by_office(file_obj):
   c_col = pick("Reason Type", 2)
   t_col = pick("T", 19)
   if g_col is None or c_col is None or t_col is None:
-    return pd.DataFrame(columns=["code", "name", "b2b"])
+    return pd.DataFrame(columns=["code", "name", "b2b", "d100", "d3m"])
 
   w = pd.DataFrame()
   w["code"] = df_in[g_col].apply(normalize_short_code)
@@ -190,6 +229,9 @@ def compute_b2b_by_office(file_obj):
   out = pd.DataFrame({"code": sorted(w["code"].unique())})
   out["name"] = out["code"].map(names).fillna("")
   out["b2b"] = out["code"].map(b2b).fillna(0.0)
+  # نفس حدود التقرير: حركه 100 الف > 99,000 وحركه 3 مليون > 2,999,000
+  out["d100"] = out["b2b"] > 99000
+  out["d3m"] = out["b2b"] > 2999000
   return out
 
 
@@ -199,6 +241,16 @@ def compute_b2b_cached(file_bytes):
 
 
 OFFICE_LEVEL_LABELS = {2: "ممتاز (3 مليون)", 1: "جيد (100 ألف)", 0: "ضعيف"}
+
+# أعمدة جدول المقارنة المعروضة (سبب الوضع بثلاث أجزاء)
+CMP_SHOW_COLS = [
+    "اسم المكتب",
+    "المندوب",
+    "وضع المكتب",
+    "انتقال المستوى",
+    "حركة B2B",
+    "الشهر السابق (حركه 100 / 3 مليون)",
+]
 
 
 def office_level(b2b_value):
@@ -239,18 +291,28 @@ def compare_two_months(prev_df, cur_df, code_to_emp):
     else:
       move = "ثابت"
 
+    # الجزء 1: انتقال المستوى
     if r["_merge"] == "left_only":
-      reason = f"ما ظهر بتقرير الشهر الحالي (B2B بالسابق {prev_b:,.0f})"
+      part_level = f"ما ظهر بالشهر الحالي (كان {prev_lbl})"
     elif r["_merge"] == "right_only":
-      reason = f"مكتب جديد بالشهر الحالي: {cur_lbl} (B2B {cur_b:,.0f})"
+      part_level = f"مكتب جديد: {cur_lbl}"
     elif move == "ثابت":
-      reason = (
-          f"نفس المستوى ({cur_lbl}): B2B من {prev_b:,.0f} إلى {cur_b:,.0f}"
-      )
+      part_level = f"بقي {cur_lbl}"
     else:
-      reason = (
-          f"انتقل من {prev_lbl} إلى {cur_lbl}: B2B من {prev_b:,.0f} إلى"
-          f" {cur_b:,.0f}"
+      part_level = f"انتقل من {prev_lbl} إلى {cur_lbl}"
+
+    # الجزء 2: B2B
+    part_b2b = f"B2B انتقل من {prev_b:,.0f} إلى {cur_b:,.0f}"
+
+    # الجزء 3: الشهر السابق، حركه 100 و 3 مليون Done أو لا
+    if r["_merge"] == "right_only":
+      part_prev = "لا يوجد بالشهر السابق"
+    else:
+      prev_d100 = bool(r["d100_prev"]) if pd.notna(r["d100_prev"]) else False
+      prev_d3m = bool(r["d3m_prev"]) if pd.notna(r["d3m_prev"]) else False
+      part_prev = (
+          f"حركه 100 الف: {'Done' if prev_d100 else 'لا'} | حركه 3 مليون:"
+          f" {'Done' if prev_d3m else 'لا'}"
       )
 
     rows.append({
@@ -258,12 +320,22 @@ def compare_two_months(prev_df, cur_df, code_to_emp):
         "اسم المكتب": office_name,
         "المندوب": code_to_emp.get(str(r["code"]), "غير محدد"),
         "وضع المكتب": move,
-        "سبب الوضع": reason,
+        "انتقال المستوى": part_level,
+        "حركة B2B": part_b2b,
+        "الشهر السابق (حركه 100 / 3 مليون)": part_prev,
     })
 
   out = pd.DataFrame(
       rows,
-      columns=["الشورت كود", "اسم المكتب", "المندوب", "وضع المكتب", "سبب الوضع"],
+      columns=[
+          "الشورت كود",
+          "اسم المكتب",
+          "المندوب",
+          "وضع المكتب",
+          "انتقال المستوى",
+          "حركة B2B",
+          "الشهر السابق (حركه 100 / 3 مليون)",
+      ],
   )
   order = {"نزل": 0, "صعد": 1, "ثابت": 2}
   out["_o"] = out["وضع المكتب"].map(order)
@@ -2078,19 +2150,20 @@ with tab_rand:
   st.markdown("---")
   st.subheader("📈 سجل المقارنة: شهر سابق مقابل شهر حالي")
   st.write(
-      "ارفع تقرير الشهر السابق وتقرير الشهر الحالي، ويبين منو صعد ومنو نزل"
-      " ومنو ثابت، مع السبب (حسب مجموع Busines to Business transfer)."
+      "ارفع تقرير الشهر السابق وتقرير الشهر الحالي (تكدر ترفع تقرير الكيبي"
+      " اللي نزّلته من البرنامج، أو التقرير الإجباري الأصلي، أي واحد عادي)،"
+      " ويبين منو صعد ومنو نزل ومنو ثابت، مع السبب."
   )
   col_cp, col_cc = st.columns(2)
   with col_cp:
     cmp_prev_file = st.file_uploader(
-        "تقرير الشهر السابق (Excel)",
+        "تقرير الشهر السابق (تقرير الكيبي الجاهز أو الإجباري)",
         type=["xlsx", "xls"],
         key="cmp_prev_file_v1",
     )
   with col_cc:
     cmp_cur_file = st.file_uploader(
-        "تقرير الشهر الحالي (Excel)",
+        "تقرير الشهر الحالي (تقرير الكيبي الجاهز أو الإجباري)",
         type=["xlsx", "xls"],
         key="cmp_cur_file_v1",
     )
@@ -2130,10 +2203,7 @@ with tab_rand:
             )
         ]
       cmp_df = cmp_df.reset_index(drop=True)
-      st.dataframe(
-          cmp_df[["اسم المكتب", "المندوب", "وضع المكتب", "سبب الوضع"]],
-          use_container_width=True,
-      )
+      st.dataframe(cmp_df[CMP_SHOW_COLS], use_container_width=True)
     except Exception as e_cmp:
       st.error(f"⚠️ خطأ أثناء مقارنة الشهرين: {e_cmp}")
   else:
@@ -2153,7 +2223,7 @@ with tab_rand:
   if not cmp_df.empty:
     export_frames.append((
         "سجل المقارنة",
-        cmp_df[["اسم المكتب", "المندوب", "وضع المكتب", "سبب الوضع"]],
+        cmp_df[CMP_SHOW_COLS],
     ))
 
   if export_frames:
