@@ -236,7 +236,8 @@ def compute_b2b_by_office(file_obj):
 
 
 @st.cache_data(show_spinner=False)
-def compute_b2b_cached(file_bytes):
+def compute_b2b_cached(file_bytes, cache_version=2):
+  # رقم النسخة يتغيّر كلما تغيّرت أعمدة النتيجة حتى ما تنقرأ نتيجة قديمة
   return compute_b2b_by_office(BytesIO(file_bytes))
 
 
@@ -264,6 +265,14 @@ def office_level(b2b_value):
 
 def compare_two_months(prev_df, cur_df, code_to_emp):
   """مقارنة بسيطة: صعد / نزل / ثابت مع السبب، لكل مكتب"""
+  prev_df = prev_df.copy()
+  cur_df = cur_df.copy()
+  for side_df in (prev_df, cur_df):
+    if "d100" not in side_df.columns:
+      side_df["d100"] = side_df["b2b"] > 99000
+    if "d3m" not in side_df.columns:
+      side_df["d3m"] = side_df["b2b"] > 2999000
+
   m = prev_df.merge(
       cur_df,
       on="code",
