@@ -266,6 +266,58 @@ def style_with_commas(df_in):
 # --- دوال تبويب العشوائيات ---
 
 
+@st.cache_data(show_spinner=False)
+def find_active_status_map(file_bytes):
+  """
+  يدور بكل أوراق الملف على عمود حالة المكتب (اسمه فيه status أو state أو
+  حالة، وقيمه مثل Active / Frozen / نشط / مجمد).
+  يرجع: ({الشورت كود: True إذا نشط، False إذا مجمد}, [أسماء الأعمدة المستعملة])
+  """
+  flags = {}
+  used_cols = []
+  try:
+    xl = pd.ExcelFile(BytesIO(file_bytes))
+  except Exception:
+    return {}, []
+
+  inactive_pat = (
+      "inactive|غير نشط|غير فعال|frozen|مجمد|suspend|closed|مغلق|block|محظور"
+  )
+  active_pat = "active|نشط|فعال"
+  for sheet in xl.sheet_names:
+    try:
+      sdf = pd.read_excel(xl, sheet_name=sheet)
+    except Exception:
+      continue
+    code_col = find_col_flexible(sdf.columns, ["shortcode", "كود"])
+    if code_col is None and len(sdf.columns) > 6:
+      code_col = sdf.columns[6]
+    if code_col is None:
+      continue
+    codes = sdf[code_col].apply(normalize_short_code)
+    for col in sdf.columns:
+      col_norm = str(col).lower().replace(" ", "").replace("_", "").replace("-", "")
+      if not any(k in col_norm for k in ("status", "state", "حالة")):
+        continue
+      vals = sdf[col].astype(str).str.strip().str.lower()
+      is_inactive = vals.str.contains(inactive_pat, regex=True)
+      is_active = vals.str.contains(active_pat, regex=True) & ~is_inactive
+      if not (is_inactive.any() or is_active.any()):
+        continue
+      used_cols.append(f"{sheet}: {col}")
+      for c_val, a_val, i_val in zip(codes, is_active, is_inactive):
+        if not c_val:
+          continue
+        rec = flags.setdefault(c_val, {"t": False, "f": False})
+        if a_val:
+          rec["t"] = True
+        if i_val:
+          rec["f"] = True
+
+  status_map = {c: (r["t"] and not r["f"]) for c, r in flags.items()}
+  return status_map, used_cols
+
+
 def is_valid_employee_name(name):
   """يستبعد الأسماء الفاضية وأي اسم فروزن (Frozen)"""
   s = "" if name is None else str(name).strip()
@@ -2129,9 +2181,14 @@ with tab_kpi:
       with pd.ExcelWriter(buffer_kpi, engine="openpyxl") as writer:
         df_to_save_kpi.to_excel(writer, index=False, sheet_name="KPI_Report")
         if emp_summary_df is not None:
-          emp_summary_df.to_excel(
-              writer, index=False, sheet_name="Employees_Target"
-          )
+          # بالشيت الثاني بالإكسل بس: حركه 100 الف تنكتب تاركت الأربع حركات
+          emp_summary_df.rename(
+              columns={
+                  "تاركت حركه 100 الف": "تاركت الأربع حركات",
+                  "المحقق حركه 100 الف": "المحقق من الأربع حركات",
+                  "نسبة حركه 100 الف (%)": "نسبة الأربع حركات (%)",
+              }
+          ).to_excel(writer, index=False, sheet_name="Employees_Target")
         # جدول إيداعات علاء سيل بنفس الشيت، تحت جدول الموظفين بسطر فاضي
         dep_start_row = (
             len(emp_summary_df) + 2 if emp_summary_df is not None else 0
@@ -2386,6 +2443,86 @@ with tab_rand:
         st.info("لا توجد مكاتب تحتاج تعويض ضمن الفلتر الحالي.")
 
   # ------------------------------------------------
+  # 1-ب) مكاتب قريبة من تحقيق 3 مليون (حسب التراكمي)، النشطة فقط
+  # ------------------------------------------------
+  st.markdown("---")
+  st.subheader("🎯 مكاتب قريبة من تحقيق 3 مليون (حسب التراكمي) - نشطة فقط")
+  near_all_df = pd.DataFrame()
+  if data_ready and "الرصيد التراكمي" in kpi_full.columns:
+    # حالة المكتب (Active / Frozen) من الملفات المرفوعة
+    status_map = {}
+    status_cols_used = []
+    for up_file in (kpi_uploaded_file, rep_uploaded_file):
+      if up_file is not None:
+        s_map, s_cols = find_active_status_map(up_file.getvalue())
+        status_cols_used += s_cols
+        for c_k, a_v in s_map.items():
+          status_map[c_k] = status_map.get(c_k, True) and a_v
+
+    near_pool = kpi_full.copy()
+    near_pool["_emp"] = near_pool["Short Code"].map(code_to_emp)
+    near_pool = near_pool[near_pool["_emp"].notna()]
+    # المبلغ الناقص لحد 3 مليون، والمكتب اللي وصل أصلاً ما ينحط
+    near_pool["_short"] = 3000000.0 - near_pool["الرصيد التراكمي"].astype(float)
+    near_pool = near_pool[near_pool["_short"] > 0]
+
+    if status_map:
+      is_act = (
+          near_pool["Short Code"].map(status_map).fillna(False).astype(bool)
+      )
+      excluded_n = int((~is_act).sum())
+      near_pool = near_pool[is_act]
+      st.caption(
+          "حالة المكتب مأخوذة من: " + "، ".join(status_cols_used)
+          + f" | تم استبعاد {excluded_n} مكتب (مجمد أو حالته غير معروفة)."
+      )
+    else:
+      st.warning(
+          "ما لكيت عمود حالة المكتب (Active / Frozen) بالملفات المرفوعة، فالقائمة"
+          " بدون فلتر نشط. قلّي اسم العمود وبأي ملف أو ورقة موجود."
+      )
+
+    near_finished = set()
+    if emp_sum is not None and not emp_sum.empty:
+      near_done = (emp_sum["تاركت حركه 3 مليون"] > 0) & (
+          emp_sum["نسبة حركه 3 مليون (%)"] >= 100.0
+      )
+      near_finished = set(emp_sum.loc[near_done, "اسم الموظف"])
+
+    near_emp_list = emp_names_all if chosen_emp == "الكل" else [chosen_emp]
+    near_blocks = []
+    for emp_name in near_emp_list:
+      if emp_name in near_finished:
+        continue
+      near_grp = (
+          near_pool[near_pool["_emp"] == emp_name]
+          .sort_values("_short", ascending=True)
+          .head(10)
+      )
+      if near_grp.empty:
+        continue
+      near_df = pd.DataFrame({
+          "الشورت كود": near_grp["Short Code"].values,
+          "اسم المكتب": near_grp["Organiztione Arabic name"].values,
+          "العنوان": near_grp["address"].values,
+          "الهاتف": near_grp["msisdn"].values,
+          "الرصيد التراكمي": near_grp["الرصيد التراكمي"].values,
+          "المبلغ الناقص لـ 3 مليون": near_grp["_short"].values,
+      })
+      st.markdown(f"#### 👤 {emp_name}")
+      st.dataframe(style_with_commas(near_df), use_container_width=True)
+      near_export = near_df.copy()
+      near_export.insert(0, "اسم الموظف", emp_name)
+      near_blocks.append(near_export)
+
+    if near_blocks:
+      near_all_df = pd.concat(near_blocks, ignore_index=True)
+    else:
+      st.info("لا توجد مكاتب نشطة قريبة من 3 مليون ضمن الفلتر الحالي.")
+  elif data_ready:
+    st.info("ارفع ملف الرصيد التراكمي بتبويب **📈 KPI** حتى تظهر هذي القائمة.")
+
+  # ------------------------------------------------
   # 2) رسم بياني مرتب: الموظفين حسب نسبة التحقيق الكلية
   # ------------------------------------------------
   st.markdown("---")
@@ -2574,6 +2711,8 @@ with tab_rand:
   export_frames = []
   if not rand_all_df.empty:
     export_frames.append(("العشوائيات", rand_all_df))
+  if not near_all_df.empty:
+    export_frames.append(("قريبة من 3 مليون", near_all_df))
   if not chart_emp_df.empty:
     export_frames.append(("ترتيب الموظفين", chart_emp_df))
   if not halves_df.empty:
