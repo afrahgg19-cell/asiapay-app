@@ -437,6 +437,13 @@ CMP_SHOW_COLS = [
     "الشهر السابق (حركه 100 / 3 مليون)",
 ]
 
+# أسماء العرض لأعمدة حركه 100 الف بجدول تاركت الموظفين (الحساب ما يتغيّر)
+FOUR_MOVES_RENAME = {
+    "تاركت حركه 100 الف": "تاركت الأربع حركات",
+    "المحقق حركه 100 الف": "المحقق من الأربع حركات",
+    "نسبة حركه 100 الف (%)": "نسبة الأربع حركات (%)",
+}
+
 
 def office_level(b2b_value):
   """مستوى المكتب حسب مجموع B2B (نفس حدود حركه 3 مليون وحركه 100 الف)"""
@@ -2094,7 +2101,8 @@ with tab_kpi:
       st.subheader("🎯 تاركت الموظفين (حسب حركه 100 الف وحركه 3 مليون)")
       if emp_summary_df is not None:
         st.dataframe(
-            style_with_commas(emp_summary_df), use_container_width=True
+            style_with_commas(emp_summary_df.rename(columns=FOUR_MOVES_RENAME)),
+            use_container_width=True,
         )
 
         with st.expander(
@@ -2108,7 +2116,9 @@ with tab_kpi:
           editor_src = emp_summary_df[
               emp_summary_df["اسم الموظف"] != "بدون موظف"
           ][["اسم الموظف", "تاركت حركه 100 الف", "تاركت حركه 3 مليون"]]
-          editor_src = editor_src.reset_index(drop=True)
+          editor_src = editor_src.reset_index(drop=True).rename(
+              columns={"تاركت حركه 100 الف": "تاركت الأربع حركات"}
+          )
           if editor_src.empty:
             st.info("لا يوجد موظفين لإدخال تاركت لهم.")
           else:
@@ -2120,7 +2130,7 @@ with tab_kpi:
                   disabled=["اسم الموظف"],
                   num_rows="fixed",
                   column_config={
-                      "تاركت حركه 100 الف": st.column_config.NumberColumn(
+                      "تاركت الأربع حركات": st.column_config.NumberColumn(
                           min_value=0, step=1, format="%d"
                       ),
                       "تاركت حركه 3 مليون": st.column_config.NumberColumn(
@@ -2138,7 +2148,7 @@ with tab_kpi:
               rows_to_save = [
                   (
                       str(r["اسم الموظف"]),
-                      _num(r["تاركت حركه 100 الف"]),
+                      _num(r["تاركت الأربع حركات"]),
                       _num(r["تاركت حركه 3 مليون"]),
                   )
                   for _, r in edited_targets.iterrows()
