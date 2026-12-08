@@ -2315,6 +2315,17 @@ with tab_rand:
           st.success("تم حذف اللقطة.")
           st.rerun()
 
+  # حالة المكتب (Active / Frozen) من الملفات المرفوعة، تُستعمل بالقائمتين
+  status_map = {}
+  status_cols_used = []
+  if data_ready:
+    for up_file in (kpi_uploaded_file, rep_uploaded_file):
+      if up_file is not None:
+        s_map, s_cols = find_active_status_map(up_file.getvalue())
+        status_cols_used += s_cols
+        for c_k, a_v in s_map.items():
+          status_map[c_k] = status_map.get(c_k, True) and a_v
+
   # ------------------------------------------------
   # 1) عشوائيات: 10 مكاتب تحتاج تعويض لكل موظف
   # ------------------------------------------------
@@ -2339,65 +2350,26 @@ with tab_rand:
       if st.button("🔀 عينة عشوائية جديدة", key="rand_new_sample"):
         st.session_state["rand_seed"] += 1
 
-      # --- رصيد المحفظة حسب الفترات (من اللقطات المحفوظة) ---
-      # الفترة 1: من آخر يوم بالشهر السابق (30 أو 31) إلى 16 (داخل)
-      # الفترة 2: من 17 إلى آخر يوم بالشهر (بدون 16 وبدون 1 من الشهر الجاي)
-      w1_col_name = None
-      w2_col_name = None
-      w1_map = {}
-      w2_map = {}
-      snaps_dates_df = list_wallet_snapshot_dates()
-      if snaps_dates_df.empty:
-        st.caption(
-            "لا توجد لقطات رصيد محفوظة بعد، فما راح تظهر أعمدة رصيد المحفظة"
-            " حسب الفترات."
-        )
-      else:
-        month_opts = sorted(
-            {pd.Timestamp(d).strftime("%Y-%m") for d in snaps_dates_df["التاريخ"]},
-            reverse=True,
-        )
-        sel_month = st.selectbox(
-            "📅 الشهر لفترات رصيد المحفظة", month_opts, key="rand_wallet_month"
-        )
-        y_sel, m_sel = int(sel_month[:4]), int(sel_month[5:7])
-        month_first = pd.Timestamp(year=y_sel, month=m_sel, day=1)
-        w1_start = (month_first - pd.Timedelta(days=1)).date()
-        w1_end = pd.Timestamp(year=y_sel, month=m_sel, day=16).date()
-        w2_start = pd.Timestamp(year=y_sel, month=m_sel, day=17).date()
-        w2_end = (
-            (month_first + pd.offsets.MonthBegin(1)) - pd.Timedelta(days=1)
-        ).date()
-
-        snap_rows = load_wallet_snapshots(w1_start, w2_end)
-        if not snap_rows.empty:
-          snap_dt = pd.to_datetime(snap_rows["snap_date"])
-          m1 = (snap_dt >= pd.Timestamp(w1_start)) & (
-              snap_dt <= pd.Timestamp(w1_end)
-          )
-          m2 = (snap_dt >= pd.Timestamp(w2_start)) & (
-              snap_dt <= pd.Timestamp(w2_end)
-          )
-          w1_map = snap_rows[m1].groupby("short_code")["balance"].sum().to_dict()
-          w2_map = snap_rows[m2].groupby("short_code")["balance"].sum().to_dict()
-          n_days1 = snap_dt[m1].dt.normalize().nunique()
-          n_days2 = snap_dt[m2].dt.normalize().nunique()
-        else:
-          n_days1 = 0
-          n_days2 = 0
-        tot_days1 = (w1_end - w1_start).days + 1
-        tot_days2 = (w2_end - w2_start).days + 1
-        w1_col_name = f"رصيد المحفظة من {w1_start:%d/%m} إلى {w1_end:%d/%m}"
-        w2_col_name = f"رصيد المحفظة من {w2_start:%d/%m} إلى {w2_end:%d/%m}"
-        st.caption(
-            f"الفترة الأولى: {n_days1} يوم محفوظ من {tot_days1} | الفترة"
-            f" الثانية: {n_days2} يوم محفوظ من {tot_days2}. الرقم = مجموع"
-            " أرصدة الأيام المحفوظة بالفترة."
-        )
-
       pool = kpi_full[kpi_full["وضع المحفظة"] == "لازم تعوض"].copy()
       pool["_emp"] = pool["Short Code"].map(code_to_emp)
       pool = pool[pool["_emp"].notna()]
+
+      # النشطة فقط (مو مجمدة)
+      if status_map:
+        pool_active = (
+            pool["Short Code"].map(status_map).fillna(False).astype(bool)
+        )
+        pool_excluded = int((~pool_active).sum())
+        pool = pool[pool_active]
+        st.caption(
+            "حالة المكتب مأخوذة من: " + "، ".join(status_cols_used)
+            + f" | تم استبعاد {pool_excluded} مكتب (مجمد أو حالته غير معروفة)."
+        )
+      else:
+        st.warning(
+            "ما لكيت عمود حالة المكتب (Active / Frozen) بالملفات المرفوعة،"
+            " فالقائمة بدون فلتر نشط. قلّي اسم العمود وبأي ملف أو ورقة موجود."
+        )
       # المبلغ المطلوب للوصول لـ 3 مليون (مو للوضع المثالي)
       pool["_amount"] = (
           3000000.0 - pool["الرصيد التراكمي"].astype(float)
@@ -2431,11 +2403,9 @@ with tab_rand:
             "اسم المكتب": picked["Organiztione Arabic name"].values,
             "العنوان": picked["address"].values,
             "الهاتف": picked["msisdn"].values,
+            "الرصيد التراكمي": picked["الرصيد التراكمي"].values,
             "المبلغ المطلوب للوصول لـ 3 مليون": picked["_amount"].values,
         })
-        if w1_col_name is not None:
-          show_df[w1_col_name] = picked["Short Code"].map(w1_map).values
-          show_df[w2_col_name] = picked["Short Code"].map(w2_map).values
         st.markdown(f"#### 👤 {emp_name}")
         st.dataframe(style_with_commas(show_df), use_container_width=True)
         export_df = show_df.copy()
@@ -2459,16 +2429,6 @@ with tab_rand:
   st.subheader("🎯 مكاتب قريبة من تحقيق 3 مليون (حسب التراكمي) - نشطة فقط")
   near_all_df = pd.DataFrame()
   if data_ready and "الرصيد التراكمي" in kpi_full.columns:
-    # حالة المكتب (Active / Frozen) من الملفات المرفوعة
-    status_map = {}
-    status_cols_used = []
-    for up_file in (kpi_uploaded_file, rep_uploaded_file):
-      if up_file is not None:
-        s_map, s_cols = find_active_status_map(up_file.getvalue())
-        status_cols_used += s_cols
-        for c_k, a_v in s_map.items():
-          status_map[c_k] = status_map.get(c_k, True) and a_v
-
     near_pool = kpi_full.copy()
     near_pool["_emp"] = near_pool["Short Code"].map(code_to_emp)
     near_pool = near_pool[near_pool["_emp"].notna()]
