@@ -2550,7 +2550,7 @@ with tab_rand:
   # 1) عشوائيات: 10 مكاتب تحتاج تعويض لكل موظف
   # ------------------------------------------------
   st.markdown("---")
-  st.subheader("🎲 10 مكاتب تحتاج تعويض لكل موظف (مرتبة من الأقل للأكثر)")
+  st.subheader("🎲 10 مكاتب تحتاج أقل مبلغ تعويض لكل موظف (نشطة فقط)")
   rand_all_df = pd.DataFrame()
   if data_ready:
     has_cum = (
@@ -2563,13 +2563,6 @@ with tab_rand:
           " تحتاج تعويض."
       )
     else:
-      if "rand_seed" not in st.session_state:
-        st.session_state["rand_seed"] = int(
-            pd.Timestamp.now().strftime("%Y%m%d")
-        )
-      if st.button("🔀 عينة عشوائية جديدة", key="rand_new_sample"):
-        st.session_state["rand_seed"] += 1
-
       pool = kpi_full[kpi_full["وضع المحفظة"] == "لازم تعوض"].copy()
       pool["_emp"] = pool["Short Code"].map(code_to_emp)
       pool = pool[pool["_emp"].notna()]
@@ -2613,11 +2606,8 @@ with tab_rand:
         grp = pool[pool["_emp"] == emp_name]
         if grp.empty:
           continue
-        emp_idx = emp_names_all.index(emp_name)
-        picked = grp.sample(
-            n=min(10, len(grp)),
-            random_state=st.session_state["rand_seed"] + emp_idx,
-        ).sort_values("_amount", ascending=True)
+        # أقل 10 مكاتب مبلغاً مطلوباً للتعويض (الأقرب لـ 3 مليون)
+        picked = grp.sort_values("_amount", ascending=True).head(10)
         show_df = pd.DataFrame({
             "الشورت كود": picked["Short Code"].values,
             "اسم المكتب": picked["Organiztione Arabic name"].values,
@@ -3360,16 +3350,17 @@ with tab_manager:
   # 5-ب) المكاتب الأبعد عن 3 مليون (النشطة فقط)
   # ------------------------------------------------
   st.markdown("---")
-  st.subheader("🧗 مكاتب نشطة تحتاج تعويض لـ 3 مليون (من الأقل مبلغاً للأكثر)")
+  st.subheader("🧗 مكاتب نشطة تحتاج أقل مبلغ تعويض لـ 3 مليون")
   mg_far_all = pd.DataFrame()
   if not mg_has_cum:
     st.info("ارفع ملف الرصيد التراكمي بتبويب **📈 KPI** حتى تظهر هذي القائمة.")
   elif mg_scope.empty:
     st.info("لا توجد مكاتب مربوطة بموظف ضمن الفلتر الحالي.")
   else:
-    far_pool = mg_scope[mg_scope["_active"]].copy()
-    far_pool["_short"] = 3000000.0 - far_pool["الرصيد التراكمي"].astype(float)
-    far_pool = far_pool[far_pool["_short"] > 0]
+    # المكاتب النشطة اللي وضعها «لازم تعوض»، والمبلغ للوصول لـ 3 مليون
+    far_pool = mg_weak.copy()
+    if not far_pool.empty:
+      far_pool["_short"] = far_pool["_amount"]
     if mg_status_map:
       st.caption(
           "حالة المكتب مأخوذة من: " + "، ".join(mg_status_cols)
