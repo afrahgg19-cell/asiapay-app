@@ -3357,6 +3357,75 @@ with tab_manager:
         )
 
   # ------------------------------------------------
+  # 5-ب) المكاتب الأبعد عن 3 مليون (النشطة فقط)
+  # ------------------------------------------------
+  st.markdown("---")
+  st.subheader("🧗 المكاتب الأبعد عن 3 مليون (نشطة فقط)")
+  mg_far_all = pd.DataFrame()
+  if not mg_has_cum:
+    st.info("ارفع ملف الرصيد التراكمي بتبويب **📈 KPI** حتى تظهر هذي القائمة.")
+  elif mg_scope.empty:
+    st.info("لا توجد مكاتب مربوطة بموظف ضمن الفلتر الحالي.")
+  else:
+    far_pool = mg_scope[mg_scope["_active"]].copy()
+    far_pool["_short"] = 3000000.0 - far_pool["الرصيد التراكمي"].astype(float)
+    far_pool = far_pool[far_pool["_short"] > 0]
+    if mg_status_map:
+      st.caption(
+          "حالة المكتب مأخوذة من: " + "، ".join(mg_status_cols)
+          + f" | المجمد وغير معروف الحالة مستبعد ({int((~mg_scope['_active']).sum()):,}"
+          " مكتب ضمن الفلتر)."
+      )
+    else:
+      st.warning(
+          "ما لكيت عمود حالة المكتب (Active / Frozen) بالملفات المرفوعة،"
+          " فالقائمة بدون فلتر نشط. قلّي اسم العمود وبأي ملف أو ورقة موجود."
+      )
+    far_n = int(
+        st.number_input(
+            "عدد المكاتب لكل موظف",
+            min_value=1,
+            max_value=100,
+            value=10,
+            step=1,
+            key="mg_far_n",
+        )
+    )
+    far_blocks = []
+    for far_emp in sorted(far_pool["_emp"].unique()):
+      far_grp = (
+          far_pool[far_pool["_emp"] == far_emp]
+          .sort_values("_short", ascending=False)
+          .head(far_n)
+      )
+      if far_grp.empty:
+        continue
+      far_df = pd.DataFrame({
+          "الشورت كود": far_grp["Short Code"].values,
+          "اسم المكتب": far_grp["Organiztione Arabic name"].values,
+          "العنوان": far_grp["address"].values,
+          "الهاتف": far_grp["msisdn"].values,
+          "الرصيد التراكمي": far_grp["الرصيد التراكمي"].values,
+          "المبلغ الناقص لـ 3 مليون": far_grp["_short"].values,
+      })
+      st.markdown(f"#### 👤 {far_emp}")
+      st.dataframe(style_with_commas(far_df), use_container_width=True)
+      far_blocks.append((far_emp, far_df))
+    if far_blocks:
+      mg_far_all = far_blocks
+      st.download_button(
+          label="📥 تحميل المكاتب الأبعد (شيت لكل موظف)",
+          data=build_styled_workbook_bytes(far_blocks),
+          file_name="Farthest_Offices_From_3M.xlsx",
+          mime=(
+              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+          ),
+          key="mg_dl_far",
+      )
+    else:
+      st.info("لا توجد مكاتب نشطة بعيدة عن 3 مليون ضمن الفلتر الحالي.")
+
+  # ------------------------------------------------
   # 6) سجل متابعة المكاتب
   # ------------------------------------------------
   st.markdown("---")
