@@ -2583,10 +2583,8 @@ with tab_rand:
             "ما لكيت عمود حالة المكتب (Active / Frozen) بالملفات المرفوعة،"
             " فالقائمة بدون فلتر نشط. قلّي اسم العمود وبأي ملف أو ورقة موجود."
         )
-      # المبلغ المطلوب للوصول لـ 3 مليون (مو للوضع المثالي)
-      pool["_amount"] = (
-          3000000.0 - pool["الرصيد التراكمي"].astype(float)
-      ).clip(lower=0.0)
+      # المبلغ المطلوب تعويضه (نفس عمود التقرير)، والأقل مبلغاً هو الأول
+      pool["_amount"] = pool["المبلغ المطلوب تعويضه"].astype(float)
 
       # الموظف اللي خلّص تاركت 3 مليون ما ينحط
       finished_emps = set()
@@ -2614,7 +2612,7 @@ with tab_rand:
             "العنوان": picked["address"].values,
             "الهاتف": picked["msisdn"].values,
             "الرصيد التراكمي": picked["الرصيد التراكمي"].values,
-            "المبلغ المطلوب للوصول لـ 3 مليون": picked["_amount"].values,
+            "المبلغ المطلوب تعويضه": picked["_amount"].values,
         })
         st.markdown(f"#### 👤 {emp_name}")
         st.dataframe(style_with_commas(show_df), use_container_width=True)
@@ -3350,7 +3348,7 @@ with tab_manager:
   # 5-ب) المكاتب الأبعد عن 3 مليون (النشطة فقط)
   # ------------------------------------------------
   st.markdown("---")
-  st.subheader("🧗 مكاتب نشطة تحتاج أقل مبلغ تعويض لـ 3 مليون")
+  st.subheader("🧗 مكاتب نشطة تحتاج أقل مبلغ تعويض")
   mg_far_all = pd.DataFrame()
   if not mg_has_cum:
     st.info("ارفع ملف الرصيد التراكمي بتبويب **📈 KPI** حتى تظهر هذي القائمة.")
@@ -3360,7 +3358,7 @@ with tab_manager:
     # المكاتب النشطة اللي وضعها «لازم تعوض»، والمبلغ للوصول لـ 3 مليون
     far_pool = mg_weak.copy()
     if not far_pool.empty:
-      far_pool["_short"] = far_pool["_amount"]
+      far_pool["_short"] = far_pool["المبلغ المطلوب تعويضه"].astype(float)
     if mg_status_map:
       st.caption(
           "حالة المكتب مأخوذة من: " + "، ".join(mg_status_cols)
@@ -3396,7 +3394,7 @@ with tab_manager:
           "اسم المكتب": far_grp["Organiztione Arabic name"].values,
           "العنوان": far_grp["address"].values,
           "تل المكتب": far_grp["msisdn"].values,
-          "المبلغ المطلوب تعويضه للوصول لـ 3 مليون": far_grp["_short"].values,
+          "المبلغ المطلوب تعويضه": far_grp["_short"].values,
       })
       st.markdown(f"#### 👤 {far_emp}")
       st.dataframe(style_with_commas(far_df), use_container_width=True)
