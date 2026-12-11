@@ -3360,7 +3360,7 @@ with tab_manager:
   # 5-ب) المكاتب الأبعد عن 3 مليون (النشطة فقط)
   # ------------------------------------------------
   st.markdown("---")
-  st.subheader("🧗 المكاتب الأبعد عن 3 مليون (نشطة فقط)")
+  st.subheader("🧗 مكاتب نشطة تحتاج تعويض لـ 3 مليون (من الأقل مبلغاً للأكثر)")
   mg_far_all = pd.DataFrame()
   if not mg_has_cum:
     st.info("ارفع ملف الرصيد التراكمي بتبويب **📈 KPI** حتى تظهر هذي القائمة.")
@@ -3395,7 +3395,7 @@ with tab_manager:
     for far_emp in sorted(far_pool["_emp"].unique()):
       far_grp = (
           far_pool[far_pool["_emp"] == far_emp]
-          .sort_values("_short", ascending=False)
+          .sort_values("_short", ascending=True)
           .head(far_n)
       )
       if far_grp.empty:
@@ -3404,9 +3404,8 @@ with tab_manager:
           "الشورت كود": far_grp["Short Code"].values,
           "اسم المكتب": far_grp["Organiztione Arabic name"].values,
           "العنوان": far_grp["address"].values,
-          "الهاتف": far_grp["msisdn"].values,
-          "الرصيد التراكمي": far_grp["الرصيد التراكمي"].values,
-          "المبلغ الناقص لـ 3 مليون": far_grp["_short"].values,
+          "تل المكتب": far_grp["msisdn"].values,
+          "المبلغ المطلوب تعويضه للوصول لـ 3 مليون": far_grp["_short"].values,
       })
       st.markdown(f"#### 👤 {far_emp}")
       st.dataframe(style_with_commas(far_df), use_container_width=True)
