@@ -551,12 +551,13 @@ st.markdown(
 )
 
 # استخدام الـ Tabs الأربعة العلوية
-tab1, tab2, tab3, tab_kpi, tab_rand = st.tabs([
+tab1, tab2, tab3, tab_kpi, tab_rand, tab_manager = st.tabs([
     "💳 محفظة ASIA PAY",
     "📊 المقارنة بين شهرين",
     "⭐ نسبة الإنجاز",
     "📈 KPI",
     "🎲 عشوائيات",
+    "🧭 MANAGER",
 ])
 
 # ====================================================
@@ -945,6 +946,224 @@ def delete_wallet_snapshot(snap_date):
   except Exception as e:
     st.error(f"⚠️ خطأ أثناء حذف اللقطة: {e}")
     return False
+
+
+# --- سجل متابعة المكاتب + أرشيف نسب الموظفين الشهري (تبويب MANAGER) ---
+
+
+def ensure_followups_table(cur):
+  cur.execute("""
+      CREATE TABLE IF NOT EXISTS office_followups (
+          id SERIAL PRIMARY KEY,
+          short_code TEXT NOT NULL,
+          office_name TEXT,
+          employee_name TEXT,
+          status TEXT NOT NULL,
+          note TEXT,
+          followup_date DATE NOT NULL,
+          created_by TEXT,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )
+  """)
+
+
+def insert_followup(
+    short_code, office_name, employee_name, status, note, followup_date,
+    created_by,
+):
+  try:
+    with get_db_connection() as conn:
+      cur = conn.cursor()
+      ensure_followups_table(cur)
+      cur.execute(
+          """
+              INSERT INTO office_followups
+              (short_code, office_name, employee_name, status, note,
+               followup_date, created_by)
+              VALUES (%s, %s, %s, %s, %s, %s, %s)
+          """,
+          (
+              str(short_code), office_name, employee_name, status, note,
+              followup_date, created_by,
+          ),
+      )
+      cur.close()
+    return True
+  except Exception as e:
+    st.error(f"⚠️ خطأ أثناء حفظ المتابعة: {e}")
+    return False
+
+
+FOLLOWUP_COLS = [
+    "id", "short_code", "office_name", "employee_name", "status", "note",
+    "followup_date", "created_by",
+]
+
+
+def load_followups(limit=1000):
+  try:
+    with get_db_connection() as conn:
+      cur = conn.cursor()
+      ensure_followups_table(cur)
+      cur.execute(
+          "SELECT id, short_code, office_name, employee_name, status, note,"
+          " followup_date, created_by FROM office_followups"
+          " ORDER BY followup_date DESC, id DESC LIMIT %s",
+          (int(limit),),
+      )
+      rows = cur.fetchall()
+      cur.close()
+    out = pd.DataFrame(rows, columns=FOLLOWUP_COLS)
+    out["followup_date"] = pd.to_datetime(out["followup_date"])
+    return out
+  except Exception as e:
+    st.error(f"⚠️ خطأ أثناء تحميل سجل المتابعة: {e}")
+    return pd.DataFrame(columns=FOLLOWUP_COLS)
+
+
+def delete_followup(followup_id):
+  try:
+    with get_db_connection() as conn:
+      cur = conn.cursor()
+      ensure_followups_table(cur)
+      cur.execute(
+          "DELETE FROM office_followups WHERE id = %s", (int(followup_id),)
+      )
+      cur.close()
+    return True
+  except Exception as e:
+    st.error(f"⚠️ خطأ أثناء حذف المتابعة: {e}")
+    return False
+
+
+def ensure_archive_table(cur):
+  cur.execute("""
+      CREATE TABLE IF NOT EXISTS employee_archive (
+          month_key TEXT NOT NULL,
+          employee_name TEXT NOT NULL,
+          offices INTEGER NOT NULL DEFAULT 0,
+          target_4 DOUBLE PRECISION NOT NULL DEFAULT 0,
+          done_4 DOUBLE PRECISION NOT NULL DEFAULT 0,
+          target_3m DOUBLE PRECISION NOT NULL DEFAULT 0,
+          done_3m DOUBLE PRECISION NOT NULL DEFAULT 0,
+          PRIMARY KEY (month_key, employee_name)
+      )
+  """)
+
+
+def save_employee_archive(month_key, rows):
+  """rows: (اسم الموظف، عدد المكاتب، تاركت 4، محقق 4، تاركت 3 مليون، محقق 3 مليون)"""
+  try:
+    with get_db_connection() as conn:
+      cur = conn.cursor()
+      ensure_archive_table(cur)
+      for name, offices, t4, d4, t3, d3 in rows:
+        cur.execute(
+            """
+                INSERT INTO employee_archive
+                (month_key, employee_name, offices, target_4, done_4,
+                 target_3m, done_3m)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (month_key, employee_name)
+                DO UPDATE SET offices = EXCLUDED.offices,
+                              target_4 = EXCLUDED.target_4,
+                              done_4 = EXCLUDED.done_4,
+                              target_3m = EXCLUDED.target_3m,
+                              done_3m = EXCLUDED.done_3m
+            """,
+            (month_key, name, int(offices), t4, d4, t3, d3),
+        )
+      cur.close()
+    return True
+  except Exception as e:
+    st.error(f"⚠️ خطأ أثناء حفظ الأرشيف الشهري: {e}")
+    return False
+
+
+ARCHIVE_COLS = [
+    "month_key", "employee_name", "offices", "target_4", "done_4",
+    "target_3m", "done_3m",
+]
+
+
+def load_employee_archive():
+  try:
+    with get_db_connection() as conn:
+      cur = conn.cursor()
+      ensure_archive_table(cur)
+      cur.execute(
+          "SELECT month_key, employee_name, offices, target_4, done_4,"
+          " target_3m, done_3m FROM employee_archive"
+          " ORDER BY month_key, employee_name"
+      )
+      rows = cur.fetchall()
+      cur.close()
+    out = pd.DataFrame(rows, columns=ARCHIVE_COLS)
+    for c in ("target_4", "done_4", "target_3m", "done_3m"):
+      out[c] = out[c].astype(float)
+    return out
+  except Exception as e:
+    st.error(f"⚠️ خطأ أثناء تحميل الأرشيف الشهري: {e}")
+    return pd.DataFrame(columns=ARCHIVE_COLS)
+
+
+def build_status_map(files):
+  """يرجع ({الشورت كود: نشط؟}، أسماء الأعمدة المستعملة) من الملفات المرفوعة"""
+  status_out = {}
+  cols_used = []
+  for up_file in files:
+    if up_file is not None:
+      s_map, s_cols = find_active_status_map(up_file.getvalue())
+      cols_used += s_cols
+      for c_k, a_v in s_map.items():
+        status_out[c_k] = status_out.get(c_k, True) and a_v
+  return status_out, cols_used
+
+
+def build_styled_workbook_bytes(frames):
+  """frames: قائمة (اسم الشيت، DataFrame). يرجع ملف إكسل منسّق بتنسيق KPL"""
+  buf = BytesIO()
+  used_names = set()
+  with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+    for title, frame in frames:
+      safe = "".join(ch for ch in str(title) if ch not in "[]:*?/\\")[:31]
+      safe = safe.strip() or "Sheet"
+      base, n = safe, 2
+      while safe in used_names:
+        suffix = f" {n}"
+        safe = base[: 31 - len(suffix)] + suffix
+        n += 1
+      used_names.add(safe)
+      frame.to_excel(writer, index=False, sheet_name=safe)
+  buf.seek(0)
+  wb_x = openpyxl.load_workbook(buf)
+  for ws_x in wb_x.worksheets:
+    apply_kpl_styling_to_sheet(ws_x)
+  out = BytesIO()
+  wb_x.save(out)
+  out.seek(0)
+  return out
+
+
+def build_followup_message(emp_name, rows_df, limit=15):
+  """رسالة جاهزة للنسخ والإرسال للموظف بمكاتبه اللي تحتاج متابعة"""
+  lines = [
+      f"السلام عليكم {emp_name}،",
+      "هذي المكاتب اللي تحتاج متابعة اليوم (المبلغ المطلوب للوصول لـ 3"
+      " مليون):",
+      "",
+  ]
+  for i, (_, r) in enumerate(rows_df.head(limit).iterrows(), 1):
+    phone = str(r.get("الهاتف", "") or "").strip()
+    phone_txt = f" - هاتف {phone}" if phone and phone.lower() != "nan" else ""
+    lines.append(
+        f"{i}) {r['اسم المكتب']} ({r['الشورت كود']}) - ناقص"
+        f" {float(r['المبلغ المطلوب']):,.0f}{phone_txt}"
+    )
+  if len(rows_df) > limit:
+    lines.append(f"... و {len(rows_df) - limit} مكتب ثاني بملف الإكسل.")
+  lines += ["", "يرجى المتابعة وإبلاغي بالنتيجة."]
+  return "\n".join(lines)
 
 
 # --- الحفاظ على حالة الجرد الكلي ومقارنة الشهور في الذاكرة ---
@@ -2060,6 +2279,7 @@ with tab_kpi:
       st.session_state["kpi_emp_summary"] = emp_summary_df
       st.session_state["kpi_emp_col"] = emp_col_name
       st.session_state["kpi_work_df"] = work_kpi.copy()
+      st.session_state["kpi_dep_summary"] = dep_summary_df.copy()
 
       # --- حفظ لقطة رصيد المحفظة بقاعدة البيانات (تلقائي) ---
       # يحفظ مرة وحدة لكل ملف وتاريخ، مو مع كل تحديث للصفحة
@@ -2683,3 +2903,657 @@ with tab_rand:
     )
   else:
     st.info("لا توجد بيانات للتحميل حالياً.")
+
+
+# ====================================================
+# التبويب السادس: MANAGER (لوحة مدير المبيعات)
+# ====================================================
+with tab_manager:
+  st.markdown("### 🧭 MANAGER - لوحة مدير المبيعات")
+
+  mg_full = st.session_state.get("kpi_full_table")
+  mg_emp_sum = st.session_state.get("kpi_emp_summary")
+  mg_emp_col = st.session_state.get("kpi_emp_col")
+  mg_dep = st.session_state.get("kpi_dep_summary")
+
+  mg_ready = (
+      kpi_uploaded_file is not None
+      and mg_full is not None
+      and mg_emp_col is not None
+      and mg_emp_col in mg_full.columns
+  )
+
+  # ربط كل شورت كود بموظفه واسمه وهاتفه
+  mg_code_to_emp = {}
+  mg_code_to_name = {}
+  mg_code_to_phone = {}
+  if mg_ready:
+    for c_v, n_v, p_v, e_v in zip(
+        mg_full["Short Code"],
+        mg_full["Organiztione Arabic name"],
+        mg_full["msisdn"],
+        mg_full[mg_emp_col],
+    ):
+      e_s = "" if pd.isna(e_v) else str(e_v).strip()
+      if is_valid_employee_name(e_s):
+        mg_code_to_emp[str(c_v)] = e_s
+      mg_code_to_name[str(c_v)] = "" if pd.isna(n_v) else str(n_v)
+      mg_code_to_phone[str(c_v)] = "" if pd.isna(p_v) else str(p_v)
+
+  mg_emp_names = sorted(set(mg_code_to_emp.values()))
+  mg_status_map, mg_status_cols = (
+      build_status_map((kpi_uploaded_file, rep_uploaded_file))
+      if mg_ready
+      else ({}, [])
+  )
+  mg_today = get_now_baghdad().date()
+  mg_has_cum = mg_ready and (
+      "الرصيد التراكمي" in mg_full.columns
+      and "وضع المحفظة" in mg_full.columns
+  )
+
+  if not mg_ready:
+    st.info(
+        "📌 ارفع ملف الـ KPI وملف الإكسل الاختياري (فيه اسم الموظف) بتبويب"
+        " **📈 KPI** أولاً حتى تظهر لوحة المدير. أقسام سجل المتابعة والأرشيف"
+        " تظهر بدون ما ترفع."
+    )
+
+  mg_filter_emp = st.selectbox(
+      "🔎 فلتر الموظف (للوحة، والقوائم، وسجل المتابعة)",
+      ["الكل"] + mg_emp_names,
+      key="mg_emp_filter",
+  )
+
+  # المكاتب اللي لها موظف (حسب الفلتر)، مع حالة النشاط
+  mg_scope = pd.DataFrame()
+  if mg_ready:
+    mg_scope = mg_full[mg_full["Short Code"].astype(str).isin(mg_code_to_emp)]
+    mg_scope = mg_scope.copy()
+    mg_scope["_emp"] = mg_scope["Short Code"].astype(str).map(mg_code_to_emp)
+    if mg_status_map:
+      mg_scope["_active"] = (
+          mg_scope["Short Code"]
+          .astype(str)
+          .map(mg_status_map)
+          .fillna(False)
+          .astype(bool)
+      )
+    else:
+      mg_scope["_active"] = True
+    if mg_filter_emp != "الكل":
+      mg_scope = mg_scope[mg_scope["_emp"] == mg_filter_emp]
+
+  # المكاتب الضعيفة: نشطة + لازم تعوض، مع المبلغ للوصول لـ 3 مليون
+  mg_weak = pd.DataFrame()
+  if mg_has_cum and not mg_scope.empty:
+    mg_weak = mg_scope[
+        (mg_scope["وضع المحفظة"] == "لازم تعوض") & (mg_scope["_active"])
+    ].copy()
+    mg_weak["_amount"] = (
+        3000000.0 - mg_weak["الرصيد التراكمي"].astype(float)
+    ).clip(lower=0.0)
+
+  # ------------------------------------------------
+  # 1) الملخص
+  # ------------------------------------------------
+  st.markdown("---")
+  st.subheader("📌 الملخص")
+  if mg_ready and not mg_scope.empty:
+    n_all = len(mg_scope)
+    n_active = int(mg_scope["_active"].sum()) if mg_status_map else n_all
+    n_100 = int((mg_scope["حركه 100 الف"] == "Done").sum())
+    n_3m = int((mg_scope["حركه 3 مليون"] == "Done").sum())
+    n_ideal = (
+        int((mg_scope["وضع المحفظة"] == "مثالي").sum()) if mg_has_cum else 0
+    )
+
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric(
+        "المكاتب النشطة" if mg_status_map else "عدد المكاتب",
+        f"{n_active:,}",
+        help=f"من أصل {n_all:,} مكتب" if mg_status_map else None,
+    )
+    m2.metric("حققت حركه 100 الف", f"{n_100:,}")
+    m3.metric("حققت حركه 3 مليون", f"{n_3m:,}")
+    if mg_has_cum:
+      m4.metric("وضعها مثالي", f"{n_ideal:,}")
+      m5.metric("تحتاج تعويض (نشطة)", f"{len(mg_weak):,}")
+    else:
+      m4.metric("وضعها مثالي", "-")
+      m5.metric("تحتاج تعويض (نشطة)", "-")
+      st.caption(
+          "ارفع ملف الرصيد التراكمي بتبويب KPI حتى تظهر مؤشرات المثالي"
+          " والتعويض."
+      )
+
+    if mg_emp_sum is not None and not mg_emp_sum.empty:
+      mg_emp_view = mg_emp_sum.copy()
+      if mg_filter_emp != "الكل":
+        mg_emp_view = mg_emp_view[mg_emp_view["اسم الموظف"] == mg_filter_emp]
+      tot_t = float(
+          mg_emp_view["تاركت حركه 100 الف"].sum()
+          + mg_emp_view["تاركت حركه 3 مليون"].sum()
+      )
+      tot_d = float(
+          mg_emp_view["المحقق حركه 100 الف"].sum()
+          + mg_emp_view["المحقق حركه 3 مليون"].sum()
+      )
+      if tot_t > 0:
+        st.metric(
+            "نسبة التحقيق الكلية (الأربع حركات + 3 مليون)",
+            f"{tot_d / tot_t * 100.0:,.1f}%",
+            help=f"المحقق {tot_d:,.0f} من تاركت {tot_t:,.0f}",
+        )
+      st.dataframe(
+          style_with_commas(mg_emp_view.rename(columns=FOUR_MOVES_RENAME)),
+          use_container_width=True,
+      )
+
+    if mg_dep is not None and not mg_dep.empty:
+      st.markdown("**💰 إيداعات الشركات مقابل التاركت**")
+      dep_cols = st.columns(len(mg_dep))
+      for col_x, (_, d_row) in zip(dep_cols, mg_dep.iterrows()):
+        col_x.metric(
+            str(d_row["اسم الشركة"]),
+            f"{float(d_row['الإيداع الحالي']):,.0f}",
+            delta=f"{float(d_row['نسبة الإنجاز (%)']):.1f}% - {d_row['الحالة']}",
+            delta_color="off",
+        )
+  elif mg_ready:
+    st.info("لا توجد مكاتب مربوطة بموظف ضمن الفلتر الحالي.")
+
+  # ------------------------------------------------
+  # 2) توقع نهاية الشهر
+  # ------------------------------------------------
+  st.markdown("---")
+  st.subheader("🔮 توقع نهاية الشهر لكل موظف")
+  mg_day = int(cum_day_num)
+  mg_days_total = 30
+  if mg_ready and mg_emp_sum is not None and not mg_emp_sum.empty:
+    fc_rows = []
+    for _, r in mg_emp_sum.iterrows():
+      if mg_filter_emp != "الكل" and r["اسم الموظف"] != mg_filter_emp:
+        continue
+      for label, t_col, d_col in (
+          ("الأربع حركات", "تاركت حركه 100 الف", "المحقق حركه 100 الف"),
+          ("حركه 3 مليون", "تاركت حركه 3 مليون", "المحقق حركه 3 مليون"),
+      ):
+        t_val = float(r[t_col])
+        d_val = float(r[d_col])
+        if t_val <= 0:
+          continue
+        projected = d_val / max(mg_day, 1) * mg_days_total
+        remain_days = max(mg_days_total - mg_day, 0)
+        need_total = max(0.0, t_val - d_val)
+        per_day = need_total / remain_days if remain_days > 0 else need_total
+        if d_val >= t_val:
+          fc_status = "حقق التاركت"
+        elif projected >= t_val:
+          fc_status = "على المسار"
+        else:
+          fc_status = "متأخر"
+        fc_rows.append({
+            "الموظف": r["اسم الموظف"],
+            "الحركة": label,
+            "التاركت": t_val,
+            "المحقق": d_val,
+            "النسبة (%)": round(d_val / t_val * 100.0, 1),
+            "المتوقع نهاية الشهر": round(projected, 1),
+            "المتبقي": need_total,
+            "المطلوب باليوم": round(per_day, 2),
+            "الحالة": fc_status,
+        })
+    if fc_rows:
+      fc_df = pd.DataFrame(fc_rows)
+      fc_df["_o"] = fc_df["الحالة"].map(
+          {"متأخر": 0, "على المسار": 1, "حقق التاركت": 2}
+      )
+      fc_df = fc_df.sort_values(["_o", "الموظف"]).drop(columns=["_o"])
+      st.dataframe(
+          fc_df.reset_index(drop=True)
+          .style.format({
+              "التاركت": "{:,.0f}",
+              "المحقق": "{:,.0f}",
+              "النسبة (%)": "{:,.1f}",
+              "المتوقع نهاية الشهر": "{:,.1f}",
+              "المتبقي": "{:,.0f}",
+              "المطلوب باليوم": "{:,.2f}",
+          }),
+          use_container_width=True,
+      )
+      st.caption(
+          f"الحساب على اليوم {mg_day} من {mg_days_total} (من خانة اليوم الحالي"
+          " بتبويب KPI): المتوقع = المحقق ÷ اليوم × 30. حركه 3 مليون تشمل"
+          " المثالي و Done. الموظف بدون تاركت مدخل ما يظهر."
+      )
+    else:
+      st.info("أدخل تاركت الموظفين بتبويب **📈 KPI** حتى يظهر التوقع.")
+  else:
+    st.info("ارفع ملفات تبويب **📈 KPI** حتى يظهر التوقع.")
+
+  # ------------------------------------------------
+  # 3) المكاتب الساكنة والنازلة (من لقطات الرصيد اليومية)
+  # ------------------------------------------------
+  st.markdown("---")
+  st.subheader("⚠️ مكاتب انتبه عليها: ساكنة أو رصيدها نازل")
+  mg_k = int(
+      st.number_input(
+          "عدد اللقطات (الأيام) المتتالية للفحص",
+          min_value=2,
+          max_value=10,
+          value=3,
+          step=1,
+          key="mg_k_days",
+      )
+  )
+  mg_quiet_df = pd.DataFrame()
+  mg_down_df = pd.DataFrame()
+  if mg_ready:
+    snaps_recent = load_wallet_snapshots(
+        mg_today - pd.Timedelta(days=45), mg_today
+    )
+    if snaps_recent.empty:
+      st.info(
+          "لا توجد لقطات رصيد محفوظة بعد. تنحفظ تلقائياً كل ما ترفع تقرير"
+          " الكيبي، وبعد ما تتراكم عدة أيام تظهر هذي القائمة."
+      )
+    else:
+      snaps_recent["snap_date"] = pd.to_datetime(snaps_recent["snap_date"])
+      snaps_recent = snaps_recent.sort_values(["short_code", "snap_date"])
+      newest_ok = pd.Timestamp(mg_today) - pd.Timedelta(days=3)
+      quiet_rows = []
+      down_rows = []
+      for code_x, g_x in snaps_recent.groupby("short_code"):
+        code_x = str(code_x)
+        emp_x = mg_code_to_emp.get(code_x)
+        if emp_x is None:
+          continue
+        if mg_filter_emp != "الكل" and emp_x != mg_filter_emp:
+          continue
+        if mg_status_map and not mg_status_map.get(code_x, False):
+          continue
+        tail_x = g_x.tail(mg_k)
+        if len(tail_x) < mg_k or tail_x["snap_date"].iloc[-1] < newest_ok:
+          continue
+        vals_x = tail_x["balance"].tolist()
+        base_row = {
+            "الموظف": emp_x,
+            "الشورت كود": code_x,
+            "اسم المكتب": mg_code_to_name.get(code_x, ""),
+            "الهاتف": mg_code_to_phone.get(code_x, ""),
+        }
+        if max(vals_x) - min(vals_x) == 0:
+          quiet_rows.append({**base_row, "الرصيد": vals_x[-1]})
+        elif all(b < a for a, b in zip(vals_x, vals_x[1:])):
+          down_rows.append({
+              **base_row,
+              f"الرصيد قبل {mg_k - 1} يوم": vals_x[0],
+              "الرصيد الحالي": vals_x[-1],
+              "النزول": vals_x[0] - vals_x[-1],
+          })
+      mg_quiet_df = pd.DataFrame(quiet_rows)
+      mg_down_df = pd.DataFrame(down_rows)
+
+      q_col, d_col_ui = st.columns(2)
+      with q_col:
+        st.markdown(f"**😴 ساكنة: رصيدها ما تغيّر آخر {mg_k} لقطات**")
+        if mg_quiet_df.empty:
+          st.info("ما انلقت مكاتب ساكنة.")
+        else:
+          st.caption(f"العدد: {len(mg_quiet_df):,}")
+          st.dataframe(
+              style_with_commas(mg_quiet_df), use_container_width=True
+          )
+      with d_col_ui:
+        st.markdown(f"**📉 نازلة: رصيدها نازل {mg_k} لقطات متتالية**")
+        if mg_down_df.empty:
+          st.info("ما انلقت مكاتب نازلة.")
+        else:
+          st.caption(f"العدد: {len(mg_down_df):,}")
+          st.dataframe(
+              style_with_commas(mg_down_df), use_container_width=True
+          )
+      st.caption(
+          "الفحص على لقطات الرصيد المحفوظة، والمكتب لازم يكون عنده لقطة"
+          " خلال آخر 3 أيام. المجمد ينستبعد إذا انلقطت حالة المكتب."
+      )
+
+  # ------------------------------------------------
+  # 4) الرصيد التراكمي من اللقطات
+  # ------------------------------------------------
+  st.markdown("---")
+  st.subheader("🧮 الرصيد التراكمي من اللقطات المحفوظة")
+  mg_snap_dates = list_wallet_snapshot_dates()
+  mg_cum_df = pd.DataFrame()
+  if mg_snap_dates.empty:
+    st.info("لا توجد لقطات رصيد محفوظة بعد.")
+  elif not mg_ready:
+    st.info("ارفع ملفات تبويب **📈 KPI** حتى تنربط المكاتب بموظفيها.")
+  else:
+    cum_months = sorted(
+        {pd.Timestamp(d).strftime("%Y-%m") for d in mg_snap_dates["التاريخ"]},
+        reverse=True,
+    )
+    cum_month = st.selectbox("📅 الشهر", cum_months, key="mg_cum_month")
+    cm_first = pd.Timestamp(
+        year=int(cum_month[:4]), month=int(cum_month[5:7]), day=1
+    )
+    cm_last = (cm_first + pd.offsets.MonthEnd(0)).date()
+    cm_snaps = load_wallet_snapshots(cm_first.date(), cm_last)
+    if cm_snaps.empty:
+      st.info("لا توجد لقطات بهذا الشهر.")
+    else:
+      cm_snaps["snap_date"] = pd.to_datetime(cm_snaps["snap_date"])
+      cm_grp = cm_snaps.groupby("short_code").agg(
+          days=("snap_date", "nunique"),
+          cum=("balance", "sum"),
+          last_bal=("balance", "last"),
+      )
+      cm_rows = []
+      for code_x, rec in cm_grp.iterrows():
+        code_x = str(code_x)
+        emp_x = mg_code_to_emp.get(code_x)
+        if emp_x is None:
+          continue
+        if mg_filter_emp != "الكل" and emp_x != mg_filter_emp:
+          continue
+        cm_rows.append({
+            "الموظف": emp_x,
+            "الشورت كود": code_x,
+            "اسم المكتب": mg_code_to_name.get(code_x, ""),
+            "أيام محفوظة": int(rec["days"]),
+            "الرصيد التراكمي من اللقطات": float(rec["cum"]),
+            "الناقص لـ 3 مليون": max(0.0, 3000000.0 - float(rec["cum"])),
+            "آخر رصيد": float(rec["last_bal"]),
+        })
+      mg_cum_df = pd.DataFrame(cm_rows)
+      if mg_cum_df.empty:
+        st.info("لا توجد مكاتب مربوطة بموظف ضمن الفلتر الحالي.")
+      else:
+        mg_cum_df = mg_cum_df.sort_values(
+            "الرصيد التراكمي من اللقطات", ascending=False
+        ).reset_index(drop=True)
+        st.dataframe(style_with_commas(mg_cum_df), use_container_width=True)
+        st.caption(
+            "= مجموع الأرصدة المحفوظة بالشهر لكل مكتب. يعتمد على الأيام اللي"
+            " انحفظت فعلاً (عمود «أيام محفوظة»)، فالأيام اللي قبل بدء الحفظ"
+            " ما تنحسب."
+        )
+
+  # ------------------------------------------------
+  # 5) ملف ورسالة جاهزة لكل موظف
+  # ------------------------------------------------
+  st.markdown("---")
+  st.subheader("📤 ملف ورسالة جاهزة لكل موظف (مكاتبه اللي تحتاج تعويض)")
+  if not mg_has_cum:
+    st.info("ارفع ملف الرصيد التراكمي بتبويب **📈 KPI** حتى تظهر هذي القائمة.")
+  else:
+    send_pool = mg_full[mg_full["Short Code"].astype(str).isin(mg_code_to_emp)]
+    send_pool = send_pool.copy()
+    send_pool["_emp"] = send_pool["Short Code"].astype(str).map(mg_code_to_emp)
+    if mg_status_map:
+      send_pool = send_pool[
+          send_pool["Short Code"]
+          .astype(str)
+          .map(mg_status_map)
+          .fillna(False)
+          .astype(bool)
+      ]
+    send_pool = send_pool[send_pool["وضع المحفظة"] == "لازم تعوض"]
+    send_pool["_amount"] = (
+        3000000.0 - send_pool["الرصيد التراكمي"].astype(float)
+    ).clip(lower=0.0)
+
+    def _emp_send_df(emp_name_x):
+      part = send_pool[send_pool["_emp"] == emp_name_x].sort_values("_amount")
+      return pd.DataFrame({
+          "الشورت كود": part["Short Code"].values,
+          "اسم المكتب": part["Organiztione Arabic name"].values,
+          "العنوان": part["address"].values,
+          "الهاتف": part["msisdn"].values,
+          "الرصيد التراكمي": part["الرصيد التراكمي"].values,
+          "المبلغ المطلوب": part["_amount"].values,
+      })
+
+    send_emps = sorted(send_pool["_emp"].unique())
+    if not send_emps:
+      st.info("لا توجد مكاتب نشطة تحتاج تعويض.")
+    else:
+      send_idx = (
+          send_emps.index(mg_filter_emp) if mg_filter_emp in send_emps else 0
+      )
+      send_emp = st.selectbox(
+          "الموظف", send_emps, index=send_idx, key="mg_send_emp"
+      )
+      send_df = _emp_send_df(send_emp)
+      st.caption(f"{len(send_df):,} مكتب نشط يحتاج تعويض.")
+      st.dataframe(style_with_commas(send_df), use_container_width=True)
+      st.markdown("**✉️ رسالة جاهزة (اضغط أيقونة النسخ)**")
+      st.code(build_followup_message(send_emp, send_df), language=None)
+
+      dl_a, dl_b = st.columns(2)
+      with dl_a:
+        st.download_button(
+            label=f"📥 ملف {send_emp} (Excel)",
+            data=build_styled_workbook_bytes([(send_emp, send_df)]),
+            file_name=f"Follow_Up_{send_emp}.xlsx",
+            mime=(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ),
+            key="mg_dl_one_emp",
+        )
+      with dl_b:
+        st.download_button(
+            label="📥 ملف كل الموظفين (شيت لكل موظف)",
+            data=build_styled_workbook_bytes(
+                [(e_x, _emp_send_df(e_x)) for e_x in send_emps]
+            ),
+            file_name="Follow_Up_All_Employees.xlsx",
+            mime=(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ),
+            key="mg_dl_all_emp",
+        )
+
+  # ------------------------------------------------
+  # 6) سجل متابعة المكاتب
+  # ------------------------------------------------
+  st.markdown("---")
+  st.subheader("📝 سجل متابعة المكاتب")
+  if mg_ready and mg_code_to_emp:
+    fu_codes = [
+        c_x
+        for c_x, e_x in mg_code_to_emp.items()
+        if mg_filter_emp == "الكل" or e_x == mg_filter_emp
+    ]
+    fu_labels = {
+        f"{mg_code_to_name.get(c_x, '')} ({c_x}) - {mg_code_to_emp[c_x]}": c_x
+        for c_x in sorted(fu_codes)
+    }
+    with st.form("mg_followup_form", clear_on_submit=True):
+      fu_label = st.selectbox(
+          "المكتب (اكتب للبحث)", list(fu_labels.keys()), key="mg_fu_office"
+      )
+      fu_c1, fu_c2 = st.columns(2)
+      with fu_c1:
+        fu_status = st.selectbox(
+            "النتيجة",
+            ["اتصلت", "وعد بإيداع", "لا يرد", "تم الإيداع", "أخرى"],
+            key="mg_fu_status",
+        )
+      with fu_c2:
+        fu_date = st.date_input("تاريخ المتابعة", value=mg_today, key="mg_fu_date")
+      fu_note = st.text_input(
+          "ملاحظة (مثلاً: وعد بإيداع يوم الخميس)", key="mg_fu_note"
+      )
+      fu_submit = st.form_submit_button("💾 حفظ المتابعة")
+      if fu_submit and fu_label:
+        fu_code = fu_labels[fu_label]
+        if insert_followup(
+            fu_code,
+            mg_code_to_name.get(fu_code, ""),
+            mg_code_to_emp.get(fu_code, ""),
+            fu_status,
+            fu_note.strip(),
+            fu_date,
+            st.session_state.get("auth_user", ""),
+        ):
+          st.success("تم حفظ المتابعة.")
+  elif not mg_ready:
+    st.caption("ارفع ملفات تبويب KPI حتى تقدر تختار المكتب وتضيف متابعة.")
+
+  fu_all = load_followups(1000)
+  if mg_filter_emp != "الكل" and not fu_all.empty:
+    fu_all = fu_all[fu_all["employee_name"] == mg_filter_emp]
+
+  if fu_all.empty:
+    st.info("لا توجد متابعات مسجلة حتى الآن.")
+  else:
+    fu_show = fu_all.rename(
+        columns={
+            "id": "رقم",
+            "short_code": "الشورت كود",
+            "office_name": "اسم المكتب",
+            "employee_name": "الموظف",
+            "status": "النتيجة",
+            "note": "ملاحظة",
+            "followup_date": "التاريخ",
+            "created_by": "سجّلها",
+        }
+    ).copy()
+    fu_show["التاريخ"] = fu_show["التاريخ"].dt.strftime("%Y-%m-%d")
+    st.dataframe(fu_show.head(200), use_container_width=True)
+
+    with st.expander("🗑️ حذف متابعة (إذا انكتبت غلط)"):
+      del_fu_id = st.selectbox(
+          "رقم المتابعة", fu_show["رقم"].tolist(), key="mg_fu_del_id"
+      )
+      if st.button("حذف المتابعة المختارة", key="mg_fu_del_btn"):
+        if delete_followup(del_fu_id):
+          st.success("تم الحذف.")
+          st.rerun()
+
+  # المكاتب الضعيفة اللي ما انتابعت خلال X يوم
+  if mg_has_cum and not mg_weak.empty:
+    fu_days = int(
+        st.number_input(
+            "مكاتب تحتاج تعويض وما انتابعت خلال (أيام)",
+            min_value=1,
+            max_value=60,
+            value=7,
+            step=1,
+            key="mg_fu_days",
+        )
+    )
+    fu_recent = load_followups(3000)
+    cutoff_x = pd.Timestamp(mg_today) - pd.Timedelta(days=fu_days)
+    followed_codes = (
+        set(
+            fu_recent.loc[fu_recent["followup_date"] >= cutoff_x, "short_code"]
+            .astype(str)
+            .tolist()
+        )
+        if not fu_recent.empty
+        else set()
+    )
+    not_followed = mg_weak[~mg_weak["Short Code"].astype(str).isin(followed_codes)]
+    st.markdown(
+        f"**🚩 غير متابَعة خلال {fu_days} يوم: {len(not_followed):,} من"
+        f" {len(mg_weak):,} مكتب يحتاج تعويض**"
+    )
+    if not not_followed.empty:
+      per_emp = (
+          not_followed.groupby("_emp").size().reset_index(name="عدد المكاتب")
+      )
+      per_emp.columns = ["الموظف", "عدد المكاتب غير المتابَعة"]
+      st.dataframe(
+          per_emp.sort_values("عدد المكاتب غير المتابَعة", ascending=False),
+          use_container_width=True,
+      )
+      with st.expander("عرض المكاتب غير المتابَعة"):
+        nf_df = pd.DataFrame({
+            "الموظف": not_followed["_emp"].values,
+            "الشورت كود": not_followed["Short Code"].values,
+            "اسم المكتب": not_followed["Organiztione Arabic name"].values,
+            "الهاتف": not_followed["msisdn"].values,
+            "المبلغ المطلوب": not_followed["_amount"].values,
+        }).sort_values(["الموظف", "المبلغ المطلوب"])
+        st.dataframe(style_with_commas(nf_df), use_container_width=True)
+
+  # ------------------------------------------------
+  # 7) الأرشيف الشهري لنسب الموظفين
+  # ------------------------------------------------
+  st.markdown("---")
+  st.subheader("🗃️ الأرشيف الشهري لنسب الموظفين")
+  mg_month_key = get_current_month_key()
+  if mg_emp_sum is not None and not mg_emp_sum.empty:
+    if st.button(
+        f"💾 حفظ نسب شهر {mg_month_key} بالأرشيف", key="mg_save_archive"
+    ):
+      arch_rows = [
+          (
+              str(r["اسم الموظف"]),
+              int(r["عدد المكاتب"]),
+              float(r["تاركت حركه 100 الف"]),
+              float(r["المحقق حركه 100 الف"]),
+              float(r["تاركت حركه 3 مليون"]),
+              float(r["المحقق حركه 3 مليون"]),
+          )
+          for _, r in mg_emp_sum.iterrows()
+      ]
+      if save_employee_archive(mg_month_key, arch_rows):
+        st.success(
+            f"تم حفظ نسب شهر {mg_month_key}. تكدر تحفظ أكثر من مرة، آخر حفظ"
+            " ينكتب فوق القديم."
+        )
+    st.caption(
+        "اضغط الزر آخر الشهر (أو كل ما تحب) حتى تنحفظ النسب، وبعدها تقارن"
+        " الشهور ببعض."
+    )
+  else:
+    st.caption("ارفع ملفات تبويب KPI وأدخل التاركت حتى تقدر تحفظ الشهر.")
+
+  arch_df = load_employee_archive()
+  if arch_df.empty:
+    st.info("لا يوجد أرشيف محفوظ حتى الآن.")
+  else:
+    arch_df["tot_t"] = arch_df["target_4"] + arch_df["target_3m"]
+    arch_df["tot_d"] = arch_df["done_4"] + arch_df["done_3m"]
+    arch_df["overall"] = [
+        round(d_x / t_x * 100.0, 1) if t_x > 0 else None
+        for d_x, t_x in zip(arch_df["tot_d"], arch_df["tot_t"])
+    ]
+    arch_pivot = arch_df.pivot_table(
+        index="employee_name", columns="month_key", values="overall"
+    )
+    arch_pivot = arch_pivot.reindex(sorted(arch_pivot.columns), axis=1)
+    if arch_pivot.shape[1] >= 2:
+      last_m, prev_m_key = arch_pivot.columns[-1], arch_pivot.columns[-2]
+      change = arch_pivot[last_m] - arch_pivot[prev_m_key]
+      arch_pivot["التغيير عن الشهر السابق"] = [
+          "-" if pd.isna(c_x) else (
+              f"⬆️ +{c_x:.1f}" if c_x > 0 else (
+                  f"⬇️ {c_x:.1f}" if c_x < 0 else "➖ 0.0"
+              )
+          )
+          for c_x in change
+      ]
+    arch_pivot = arch_pivot.reset_index().rename(
+        columns={"employee_name": "الموظف"}
+    )
+    st.markdown("**نسبة التحقيق الكلية (%) لكل موظف، شهر بشهر**")
+    st.dataframe(arch_pivot, use_container_width=True)
+    with st.expander("تفاصيل الأرشيف (التاركت والمحقق لكل شهر)"):
+      arch_detail = arch_df[ARCHIVE_COLS].rename(
+          columns={
+              "month_key": "الشهر",
+              "employee_name": "الموظف",
+              "offices": "عدد المكاتب",
+              "target_4": "تاركت الأربع حركات",
+              "done_4": "المحقق من الأربع حركات",
+              "target_3m": "تاركت حركه 3 مليون",
+              "done_3m": "المحقق حركه 3 مليون",
+          }
+      )
+      st.dataframe(style_with_commas(arch_detail), use_container_width=True)
