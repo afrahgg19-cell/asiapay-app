@@ -318,38 +318,6 @@ def find_active_status_map(file_bytes):
   return status_map, used_cols
 
 
-def parse_dates_flexible(series):
-  """يحوّل عمود لتواريخ: ISO (YYYY-MM-DD) سنة أولاً، والباقي يوم أولاً."""
-  s_str = series.astype(str).str.strip()
-  iso = s_str.str.match(r"^\d{4}-\d{1,2}-\d{1,2}")
-  out = pd.to_datetime(s_str.where(iso), errors="coerce")
-  out = out.fillna(pd.to_datetime(s_str.where(~iso), errors="coerce", dayfirst=True))
-  return out
-
-
-def detect_wallet_report_date(w_df):
-  """يدور على عمود تاريخ بورقة Wallet report ويرجع (آخر تاريخ، اسم العمود)."""
-  good = ["date", "time", "تاريخ", "timestamp", "updated", "as of", "asof"]
-  bad = ["create", "open", "regist", "expir", "birth", "activation", "dob"]
-  cands = []
-  for c in w_df.columns:
-    name = str(c).lower()
-    if any(g in name for g in good):
-      cands.append((any(b in name for b in bad), c))
-  cands.sort(key=lambda x: x[0])
-  for _, c in cands:
-    try:
-      ser = w_df[c].dropna()
-      if ser.empty:
-        continue
-      parsed = parse_dates_flexible(ser)
-      if parsed.notna().mean() >= 0.5:
-        return parsed.dropna().max().date(), str(c)
-    except Exception:
-      continue
-  return None, None
-
-
 def is_valid_employee_name(name):
   """يستبعد الأسماء الفاضية وأي اسم فروزن (Frozen)"""
   s = "" if name is None else str(name).strip()
@@ -1742,15 +1710,12 @@ with tab_kpi:
 
       # --- استخراج رصيد المحفظة من Wallet report إن وجد ---
       wallet_balance_map = {}
-      wallet_report_date = None
-      wallet_date_col = None
       wallet_sheet_name = next(
           (s for s in sheet_names if "wallet" in s.lower()), None
       )
       if wallet_sheet_name:
         try:
           w_df = pd.read_excel(excel_obj, sheet_name=wallet_sheet_name)
-          wallet_report_date, wallet_date_col = detect_wallet_report_date(w_df)
           h_col_w = next(
               (c for c in w_df.columns if "accounttype" in str(c).lower()), None
           )
@@ -1895,15 +1860,6 @@ with tab_kpi:
       report_last_date = (
           report_valid_dates.max().date() if not report_valid_dates.empty else None
       )
-      report_src = "عمود R بالعمليات"
-      if wallet_report_date is not None:
-        report_last_date = wallet_report_date
-        report_src = f"رصيد المحفظة (ورقة Wallet report، عمود {wallet_date_col})"
-      elif wallet_sheet_name:
-        st.caption(
-            "ℹ️ ما لقيت عمود تاريخ بورقة Wallet report، فاعتمدت على تاريخ"
-            " العمليات. اكتبلي اسم عمود التاريخ بالورقة حتى أثبّته."
-        )
       if report_last_date is None:
         report_date_ok = False
         st.warning(
@@ -1915,14 +1871,14 @@ with tab_kpi:
         report_date_ok = True
         st.success(
             f"✅ تاريخ التقرير صحيح: آخر تاريخ بيه {report_last_date:%d/%m/%Y}"
-            f" (تقرير أمس) — المصدر: {report_src}."
+            " (تقرير أمس)."
         )
       else:
         report_date_ok = False
         day_diff = (report_expected_date - report_last_date).days
         if day_diff > 0:
           st.error(
-              f"⛔ انتبه! هذا مو تقرير أمس ({report_src}). آخر تاريخ بالتقرير"
+              f"⛔ انتبه! هذا مو تقرير أمس. آخر تاريخ بالتقرير"
               f" {report_last_date:%d/%m/%Y} والمفروض {report_expected_date:%d/%m/%Y}"
               f" (أمس). التقرير قديم بـ {day_diff} يوم. نزّل التقرير الصحيح"
               " قبل ما تشتغل عليه."
