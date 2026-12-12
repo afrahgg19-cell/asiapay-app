@@ -318,6 +318,38 @@ def find_active_status_map(file_bytes):
   return status_map, used_cols
 
 
+def parse_dates_flexible(series):
+  """يحوّل عمود لتواريخ: ISO (YYYY-MM-DD) سنة أولاً، والباقي يوم أولاً."""
+  s_str = series.astype(str).str.strip()
+  iso = s_str.str.match(r"^\d{4}-\d{1,2}-\d{1,2}")
+  out = pd.to_datetime(s_str.where(iso), errors="coerce")
+  out = out.fillna(pd.to_datetime(s_str.where(~iso), errors="coerce", dayfirst=True))
+  return out
+
+
+def detect_wallet_report_date(w_df):
+  """يدور على عمود تاريخ بورقة Wallet report ويرجع (آخر تاريخ، اسم العمود)."""
+  good = ["date", "time", "تاريخ", "timestamp", "updated", "as of", "asof"]
+  bad = ["create", "open", "regist", "expir", "birth", "activation", "dob"]
+  cands = []
+  for c in w_df.columns:
+    name = str(c).lower()
+    if any(g in name for g in good):
+      cands.append((any(b in name for b in bad), c))
+  cands.sort(key=lambda x: x[0])
+  for _, c in cands:
+    try:
+      ser = w_df[c].dropna()
+      if ser.empty:
+        continue
+      parsed = parse_dates_flexible(ser)
+      if parsed.notna().mean() >= 0.5:
+        return parsed.dropna().max().date(), str(c)
+    except Exception:
+      continue
+  return None, None
+
+
 def is_valid_employee_name(name):
   """يستبعد الأسماء الفاضية وأي اسم فروزن (Frozen)"""
   s = "" if name is None else str(name).strip()
@@ -1697,7 +1729,7 @@ with tab_kpi:
   )
 
   snap_date_input = st.date_input(
-      "تاريخ رصيد المحفظة (يُحفظ بهذا التاريخ تلقائياً)",
+      "تاريخ رصيد المحفظة (يُستعمل فقط إذا ما انقرأ تاريخ التقرير تلقائياً)",
       value=(get_now_baghdad() - pd.Timedelta(days=1)).date(),
       key="kpi_snap_date_v1",
   )
@@ -1710,12 +1742,15 @@ with tab_kpi:
 
       # --- استخراج رصيد المحفظة من Wallet report إن وجد ---
       wallet_balance_map = {}
+      wallet_report_date = None
+      wallet_date_col = None
       wallet_sheet_name = next(
           (s for s in sheet_names if "wallet" in s.lower()), None
       )
       if wallet_sheet_name:
         try:
           w_df = pd.read_excel(excel_obj, sheet_name=wallet_sheet_name)
+          wallet_report_date, wallet_date_col = detect_wallet_report_date(w_df)
           h_col_w = next(
               (c for c in w_df.columns if "accounttype" in str(c).lower()), None
           )
@@ -1853,6 +1888,51 @@ with tab_kpi:
               )
           )
       work_kpi["R_date"] = r_dates
+
+      # --- فحص تاريخ التقرير: لازم يكون تقرير أمس (آخر تاريخ بعمود R) ---
+      report_expected_date = (get_now_baghdad() - pd.Timedelta(days=1)).date()
+      report_valid_dates = r_dates.dropna()
+      report_last_date = (
+          report_valid_dates.max().date() if not report_valid_dates.empty else None
+      )
+      report_src = "عمود R بالعمليات"
+      if wallet_report_date is not None:
+        report_last_date = wallet_report_date
+        report_src = f"رصيد المحفظة (ورقة Wallet report، عمود {wallet_date_col})"
+      elif wallet_sheet_name:
+        st.caption(
+            "ℹ️ ما لقيت عمود تاريخ بورقة Wallet report، فاعتمدت على تاريخ"
+            " العمليات. اكتبلي اسم عمود التاريخ بالورقة حتى أثبّته."
+        )
+      if report_last_date is None:
+        report_date_ok = False
+        st.warning(
+            "⚠️ ما كدرت أقرأ التاريخ من عمود R بالتقرير، فما أكدر أتأكد إنه"
+            f" تقرير أمس ({report_expected_date:%d/%m/%Y}). افتح التقرير وتأكد"
+            " من التاريخ بنفسك."
+        )
+      elif report_last_date == report_expected_date:
+        report_date_ok = True
+        st.success(
+            f"✅ تاريخ التقرير صحيح: آخر تاريخ بيه {report_last_date:%d/%m/%Y}"
+            f" (تقرير أمس) — المصدر: {report_src}."
+        )
+      else:
+        report_date_ok = False
+        day_diff = (report_expected_date - report_last_date).days
+        if day_diff > 0:
+          st.error(
+              f"⛔ انتبه! هذا مو تقرير أمس ({report_src}). آخر تاريخ بالتقرير"
+              f" {report_last_date:%d/%m/%Y} والمفروض {report_expected_date:%d/%m/%Y}"
+              f" (أمس). التقرير قديم بـ {day_diff} يوم. نزّل التقرير الصحيح"
+              " قبل ما تشتغل عليه."
+          )
+        else:
+          st.error(
+              f"⛔ انتبه! آخر تاريخ بالتقرير {report_last_date:%d/%m/%Y} أحدث"
+              f" من أمس ({report_expected_date:%d/%m/%Y}). تأكد إنك رفعت"
+              " الملف الصحيح."
+          )
 
       # شيل الصفوف اللي طلع كودها فاضي بعد التوحيد (صفوف فارغة/تالفة)
       work_kpi = work_kpi[work_kpi["G_upper_key"] != ""]
@@ -2284,12 +2364,30 @@ with tab_kpi:
       # --- حفظ لقطة رصيد المحفظة بقاعدة البيانات (تلقائي) ---
       # يحفظ مرة وحدة لكل ملف وتاريخ، مو مع كل تحديث للصفحة
       if wallet_balance_map:
-        snap_date_val = pd.Timestamp(snap_date_input).date()
+        # تاريخ اللقطة = آخر تاريخ بالتقرير إذا انقرأ، وإلا الخانة اللي فوق
+        snap_date_val = (
+            report_last_date
+            if report_last_date is not None
+            else pd.Timestamp(snap_date_input).date()
+        )
         snap_sig = (
             f"{kpi_uploaded_file.name}|{getattr(kpi_uploaded_file, 'size', 0)}"
             f"|{snap_date_val}"
         )
-        if st.session_state.get("snap_saved_sig") != snap_sig:
+        snap_allowed = True
+        if not report_date_ok:
+          snap_allowed = st.checkbox(
+              "💾 احفظ رصيد المحفظة رغم إن تاريخ التقرير مو تقرير أمس"
+              f" (ينحفظ بتاريخ {snap_date_val:%d/%m/%Y})",
+              value=False,
+              key="snap_force_save_v1",
+          )
+          if not snap_allowed:
+            st.warning(
+                "⏸️ ما انحفظ رصيد المحفظة تلقائياً لأن تاريخ التقرير مو"
+                " تقرير أمس."
+            )
+        if snap_allowed and st.session_state.get("snap_saved_sig") != snap_sig:
           saved_n = save_wallet_snapshot(snap_date_val, wallet_balance_map)
           if saved_n > 0:
             st.session_state["snap_saved_sig"] = snap_sig
@@ -2395,8 +2493,11 @@ with tab_kpi:
 
       # --- تجهيز اسم ملف التحميل: اسم الملف الأصلي + تاريخ أمس (يوم-شهر) ---
       original_name_no_ext = os.path.splitext(kpi_uploaded_file.name)[0]
-      yesterday_date = pd.Timestamp.now() - pd.Timedelta(days=1)
-      date_suffix = f"{yesterday_date.day}-{yesterday_date.month}"
+      if report_last_date is not None:
+        date_suffix = f"{report_last_date.day}-{report_last_date.month}"
+      else:
+        yesterday_date = pd.Timestamp.now() - pd.Timedelta(days=1)
+        date_suffix = f"{yesterday_date.day}-{yesterday_date.month}"
       out_kpi_name = f"{original_name_no_ext} {date_suffix}.xlsx"
 
       buffer_kpi = BytesIO()
