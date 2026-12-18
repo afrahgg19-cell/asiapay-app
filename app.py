@@ -1895,15 +1895,7 @@ with tab_kpi:
       report_last_date = (
           report_valid_dates.max().date() if not report_valid_dates.empty else None
       )
-      report_src = "عمود R بالعمليات"
-      if wallet_report_date is not None:
-        report_last_date = wallet_report_date
-        report_src = f"رصيد المحفظة (ورقة Wallet report، عمود {wallet_date_col})"
-      elif wallet_sheet_name:
-        st.caption(
-            "ℹ️ ما لقيت عمود تاريخ بورقة Wallet report، فاعتمدت على تاريخ"
-            " العمليات. اكتبلي اسم عمود التاريخ بالورقة حتى أثبّته."
-        )
+      report_src = "آخر معاملة (عمود R بالعمليات)"
       if report_last_date is None:
         report_date_ok = False
         st.warning(
