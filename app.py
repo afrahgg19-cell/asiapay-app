@@ -263,6 +263,42 @@ def style_with_commas(df_in):
   return df_in.style.format(fmt, na_rep="")
 
 
+@st.cache_data(show_spinner=False)
+def find_raw_status_map(file_bytes):
+  """نفس البحث عن عمود الحالة، بس يرجع النص الأصلي للحالة لكل شورت كود."""
+  raw = {}
+  try:
+    xl = pd.ExcelFile(BytesIO(file_bytes))
+  except Exception:
+    return raw
+  pat = (
+      "inactive|غير نشط|غير فعال|frozen|مجمد|suspend|closed|مغلق|block|محظور"
+      "|active|نشط|فعال"
+  )
+  for sheet in xl.sheet_names:
+    try:
+      sdf = pd.read_excel(xl, sheet_name=sheet)
+    except Exception:
+      continue
+    code_col = find_col_flexible(sdf.columns, ["shortcode", "كود"])
+    if code_col is None and len(sdf.columns) > 6:
+      code_col = sdf.columns[6]
+    if code_col is None:
+      continue
+    codes = sdf[code_col].apply(normalize_short_code)
+    for col in sdf.columns:
+      col_norm = str(col).lower().replace(" ", "").replace("_", "").replace("-", "")
+      if not any(k in col_norm for k in ("status", "state", "حالة")):
+        continue
+      vals = sdf[col].astype(str).str.strip()
+      if not vals.str.lower().str.contains(pat, regex=True).any():
+        continue
+      for c_val, v in zip(codes, vals):
+        if c_val and v and v.lower() != "nan" and c_val not in raw:
+          raw[c_val] = v
+  return raw
+
+
 # --- دوال تبويب العشوائيات ---
 
 
@@ -2404,6 +2440,23 @@ with tab_kpi:
       ]
       final_kpi_table = final_kpi_table.drop(columns=cols_to_drop_jkl)
 
+      # --- تشخيص حالة المكاتب (Active / غير نشط) ---
+      _dg_map, _dg_cols = build_status_map((kpi_uploaded_file, rep_uploaded_file))
+      if _dg_map and "Short Code" in final_kpi_table.columns:
+        _dg_codes = final_kpi_table["Short Code"].apply(normalize_short_code)
+        _dg_state = _dg_codes.map(_dg_map)
+        st.info(
+            f"🔎 حالة المكاتب بالتقرير: نشط {int((_dg_state == True).sum()):,}"
+            f" | غير نشط {int((_dg_state == False).sum()):,}"
+            f" | بدون حالة {int(_dg_state.isna().sum()):,}"
+            f" — الأعمدة المستعملة: {', '.join(_dg_cols)}"
+        )
+      else:
+        st.warning(
+            "🔎 ما لقيت عمود حالة المكتب بأي ورقة. أعمدة Wallet report:"
+            f" {list(w_df.columns) if 'w_df' in dir() else 'ما لقيت ورقة Wallet'}"
+        )
+
       st.subheader(
           "📋 نتيجة تقرير الـ KPI (دمج شامل للحركات + الإكسل الاختياري +"
           " المحفظة بالترتيب المطلوب)"
@@ -2505,23 +2558,31 @@ with tab_kpi:
             for col in df_to_save_kpi.columns
         ]
 
-      # عمود حالة المكتب بالإكسل (للتصفية): Active / غير نشط
-      xl_status_map, _xl_status_cols = build_status_map(
-          (kpi_uploaded_file, rep_uploaded_file)
-      )
+      # عمود حالة المكتب بالإكسل (للتصفية) بمكان العمود J: القيمة الأصلية للحالة
       xl_status_col_idx = None
-      if xl_status_map and "Short Code" in df_to_save_kpi.columns:
-        _is_act = (
-            df_to_save_kpi["Short Code"]
-            .apply(normalize_short_code)
-            .map(xl_status_map)
-            .fillna(False)
-            .astype(bool)
+      xl_active_vals = []
+      if "Short Code" in df_to_save_kpi.columns:
+        xl_raw_map = {}
+        for _f in (kpi_uploaded_file, rep_uploaded_file):
+          if _f is not None:
+            for _k, _v in find_raw_status_map(_f.getvalue()).items():
+              xl_raw_map.setdefault(_k, _v)
+        xl_bool_map, _xl_cols = build_status_map(
+            (kpi_uploaded_file, rep_uploaded_file)
         )
-        df_to_save_kpi["حالة المكتب"] = _is_act.map(
-            {True: "Active", False: "غير نشط"}
-        )
-        xl_status_col_idx = len(df_to_save_kpi.columns)
+        if xl_raw_map or xl_bool_map:
+          _codes = df_to_save_kpi["Short Code"].apply(normalize_short_code)
+          _status_txt = _codes.map(xl_raw_map)
+          _is_act = _codes.map(xl_bool_map)
+          _status_txt = _status_txt.where(
+              _status_txt.notna(),
+              _is_act.map({True: "Active", False: "غير نشط"}),
+          ).fillna("بدون حالة")
+          _act_flag = _codes.map(xl_bool_map).fillna(False).astype(bool)
+          xl_active_vals = sorted(set(_status_txt[_act_flag].tolist()))
+          _ins_pos = min(9, len(df_to_save_kpi.columns))
+          df_to_save_kpi.insert(_ins_pos, "حالة المكتب", _status_txt.values)
+          xl_status_col_idx = _ins_pos + 1
 
       with pd.ExcelWriter(buffer_kpi, engine="openpyxl") as writer:
         df_to_save_kpi.to_excel(writer, index=False, sheet_name="KPI_Report")
@@ -2553,12 +2614,15 @@ with tab_kpi:
       # علامات الفرز والتصفية بالترويسة؛ ومفعّل عليها Active فقط (تكدر تفتح التصفية)
       ws_kpi_main = wb_k["KPI_Report"]
       ws_kpi_main.auto_filter.ref = ws_kpi_main.dimensions
-      if xl_status_col_idx is not None:
+      if xl_status_col_idx is not None and xl_active_vals:
         ws_kpi_main.auto_filter.add_filter_column(
-            xl_status_col_idx - 1, ["Active"]
+            xl_status_col_idx - 1, xl_active_vals
         )
         for r_idx in range(2, ws_kpi_main.max_row + 1):
-          if ws_kpi_main.cell(row=r_idx, column=xl_status_col_idx).value != "Active":
+          if (
+              ws_kpi_main.cell(row=r_idx, column=xl_status_col_idx).value
+              not in xl_active_vals
+          ):
             ws_kpi_main.row_dimensions[r_idx].hidden = True
       if "Employees_Target" in wb_k.sheetnames:
         ws_emp = wb_k["Employees_Target"]
