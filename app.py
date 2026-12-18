@@ -2055,6 +2055,10 @@ with tab_kpi:
       cum_daily_pace = cum_target_val / 30.0
       cum_expected_now = cum_daily_pace * float(cum_day_num)
 
+      # كل المكاتب الموجودة بورقة Wallet report (حتى الفروزن اللي ما عندها حركات)
+      all_short_codes = all_short_codes | {
+          str(k) for k in wallet_balance_map.keys() if str(k).strip()
+      }
       all_short_codes.discard("")
 
       opt_data_map = {}
