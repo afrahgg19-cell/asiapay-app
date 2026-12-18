@@ -2408,36 +2408,6 @@ with tab_kpi:
       ]
       final_kpi_table = final_kpi_table.drop(columns=cols_to_drop_jkl)
 
-      # --- فلترة المكاتب النشطة (Active) فقط بالتقرير، وتكدر تطفيها ---
-      kpi_status_map, kpi_status_cols = build_status_map(
-          (kpi_uploaded_file, rep_uploaded_file)
-      )
-      kpi_active_only = st.checkbox(
-          "✅ عرض وتنزيل المكاتب النشطة (Active) فقط",
-          value=True,
-          key="kpi_active_only_v1",
-      )
-      if kpi_active_only:
-        if kpi_status_map and "Short Code" in final_kpi_table.columns:
-          _act_mask = (
-              final_kpi_table["Short Code"]
-              .apply(normalize_short_code)
-              .map(kpi_status_map)
-              .fillna(False)
-              .astype(bool)
-          )
-          _removed_n = int((~_act_mask).sum())
-          final_kpi_table = final_kpi_table[_act_mask].reset_index(drop=True)
-          st.caption(
-              f"🔎 فلتر النشطة شغّال: انشالت {_removed_n:,} مكتب غير نشط،"
-              f" وباقي {len(final_kpi_table):,} مكتب. شيل الصح حتى تشوف الكل."
-          )
-        else:
-          st.warning(
-              "ما لقيت عمود حالة المكتب (Active/Frozen) بالملف، فالتقرير"
-              " نازل بدون فلترة."
-          )
-
       st.subheader(
           "📋 نتيجة تقرير الـ KPI (دمج شامل للحركات + الإكسل الاختياري +"
           " المحفظة بالترتيب المطلوب)"
@@ -2539,6 +2509,24 @@ with tab_kpi:
             for col in df_to_save_kpi.columns
         ]
 
+      # عمود حالة المكتب بالإكسل (للتصفية): Active / غير نشط
+      xl_status_map, _xl_status_cols = build_status_map(
+          (kpi_uploaded_file, rep_uploaded_file)
+      )
+      xl_status_col_idx = None
+      if xl_status_map and "Short Code" in df_to_save_kpi.columns:
+        _is_act = (
+            df_to_save_kpi["Short Code"]
+            .apply(normalize_short_code)
+            .map(xl_status_map)
+            .fillna(False)
+            .astype(bool)
+        )
+        df_to_save_kpi["حالة المكتب"] = _is_act.map(
+            {True: "Active", False: "غير نشط"}
+        )
+        xl_status_col_idx = len(df_to_save_kpi.columns)
+
       with pd.ExcelWriter(buffer_kpi, engine="openpyxl") as writer:
         df_to_save_kpi.to_excel(writer, index=False, sheet_name="KPI_Report")
         if emp_summary_df is not None:
@@ -2566,6 +2554,16 @@ with tab_kpi:
       buffer_kpi.seek(0)
       wb_k = openpyxl.load_workbook(buffer_kpi)
       apply_kpl_styling_to_sheet(wb_k["KPI_Report"])
+      # علامات الفرز والتصفية بالترويسة؛ ومفعّل عليها Active فقط (تكدر تفتح التصفية)
+      ws_kpi_main = wb_k["KPI_Report"]
+      ws_kpi_main.auto_filter.ref = ws_kpi_main.dimensions
+      if xl_status_col_idx is not None:
+        ws_kpi_main.auto_filter.add_filter_column(
+            xl_status_col_idx - 1, ["Active"]
+        )
+        for r_idx in range(2, ws_kpi_main.max_row + 1):
+          if ws_kpi_main.cell(row=r_idx, column=xl_status_col_idx).value != "Active":
+            ws_kpi_main.row_dimensions[r_idx].hidden = True
       if "Employees_Target" in wb_k.sheetnames:
         ws_emp = wb_k["Employees_Target"]
         apply_kpl_styling_to_sheet(ws_emp)
